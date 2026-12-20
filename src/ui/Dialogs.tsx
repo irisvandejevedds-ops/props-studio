@@ -1,10 +1,15 @@
 // Settings, new process, process details and help.
+import type { LegendItem } from '../types'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { setProcessInfo, type ProcessFile } from '../model'
 import { ACCENTS, activeMode, type Accent, type Settings } from '../settings'
 import { presetById } from '../theme'
 import type { Template } from '../templates'
 import { TEMPLATES } from '../templates'
+import { plural } from './kit'
+import { BUILTIN_LEGEND, blocksUsing, restyleEntry } from '../legend'
+import { ColourChoices, ShapeChoices, Swatch } from './Style'
+import { useSettings } from '../settings'
 import { RULES, ruleOn } from '../validate'
 import { Icon } from './icons'
 import { Dialog } from './kit'
@@ -73,9 +78,11 @@ export function SettingsDialog(props: { settings: Settings; onChange(patch: Part
         <LookRows s={s} set={set} />
         <ColorEditor s={s} set={set} />
         <Row label="Spacing"><Seg label="Spacing" value={s.density} onChange={(density) => set({ density })} options={[['comfortable', 'Comfortable'], ['compact', 'Compact']]} /></Row>
-        <Row label="Text size"><Seg label="Text size" value={s.textSize} onChange={(textSize) => set({ textSize })} options={[['normal', 'Normal'], ['large', 'Large']]} /></Row>
+        <Row label={`Text size, ${s.textSize}%`}><input type="range" aria-label="Text size" min={80} max={150} step={5} value={s.textSize} onChange={(e) => set({ textSize: Number(e.target.value) })} /></Row>
 
         <h3>Diagram</h3>
+        <Switch checked={s.blockText === 'auto'} onChange={(on) => set({ blockText: on ? 'auto' : 12 })} label="Fit the text on blocks to each process" />
+        {s.blockText !== 'auto' && <Row label={`Block text, ${s.blockText}px`}><input type="range" aria-label="Block text size" min={8} max={18} step={0.5} value={s.blockText} onChange={(e) => set({ blockText: Number(e.target.value) })} /></Row>}
         <Row label="Link lines"><Seg label="Link lines" value={s.edgeStyle} onChange={(edgeStyle) => set({ edgeStyle })} options={[['smoothstep', 'Right angles'], ['bezier', 'Curved'], ['straight', 'Straight']]} /></Row>
         <Row label="Under each step"><Seg label="Under each step" value={s.nodeDetail} onChange={(nodeDetail) => set({ nodeDetail })} options={[['none', 'Nothing'], ['responsible', 'Who does it'], ['raci', 'Full RACI']]} /></Row>
         <Switch checked={s.snap} onChange={(snap) => set({ snap })} label="Snap steps to a grid while dragging" />
@@ -155,9 +162,14 @@ export function InfoDialog(props: { file: ProcessFile; path?: string; storage?: 
         <input id="f-info-name" value={file.name ?? ''} placeholder={file.id} onChange={(e) => props.onEdit((f) => setProcessInfo(f, { name: e.target.value }), 'info:name')} />
       </label>
       <label className="field">
+        <span>Title on the drawing <small>(optional; the name is used if empty)</small></span>
+        <input id="f-info-title" value={file.title ?? ''} placeholder={file.name ?? file.id} onChange={(e) => props.onEdit((f) => setProcessInfo(f, { title: e.target.value }), 'info:title')} />
+      </label>
+      <label className="field">
         <span>What is this process for?</span>
         <textarea id="f-info-description" rows={4} value={file.description ?? ''} onChange={(e) => props.onEdit((f) => setProcessInfo(f, { description: e.target.value }), 'info:description')} />
       </label>
+      <LegendEditor file={file} onEdit={props.onEdit} />
       <dl className="facts">
         <div><dt>Steps</dt><dd>{steps}</dd></div>
         <div><dt>Links</dt><dd>{file.edges.length}</dd></div>
@@ -167,6 +179,66 @@ export function InfoDialog(props: { file: ProcessFile; path?: string; storage?: 
         <div><dt>File</dt><dd>{props.path ? <code>{props.path}</code> : 'Not saved yet'}{props.storage ? ` · ${props.storage}` : ''}</dd></div>
       </dl>
       {props.onRenameFile && props.path && <button className="btn small" onClick={props.onRenameFile}><Icon name="edit" size={14} /> Rename the file</button>}
+    </Dialog>
+  )
+}
+
+function LegendEditor(props: { file: ProcessFile; onEdit(fn: (f: ProcessFile) => ProcessFile, key?: string): void }) {
+  const { settings, set: keep } = useSettings()
+  const legend = props.file.legend ?? []
+  const change = (next: LegendItem[], key?: string) => props.onEdit((f) => setProcessInfo(f, { legend: next }), key)
+  const set = (i: number, patch: Partial<LegendItem>, key?: string) => change(legend.map((l, k) => (k === i ? { ...l, ...patch } : l)), key)
+  // the entry whose shape and colour are being chosen
+  const [open, setOpen] = useState<number | null>(null)
+  const restyle = (i: number, patch: Parameters<typeof restyleEntry>[2]) => props.onEdit((f) => restyleEntry(f, i, patch))
+  const move = (i: number, by: number) => {
+    setOpen(null)
+    const next = [...legend]
+    next.splice(i + by, 0, ...next.splice(i, 1))
+    change(next)
+  }
+  const show = (on: boolean) => props.onEdit((f) => {
+    const { legendOff: _old, ...rest } = f.metadata ?? {}
+    return { ...f, metadata: on ? rest : { ...rest, legendOff: true } }
+  })
+  return (
+    <fieldset className="legend-edit">
+      <legend>Legend</legend>
+      <Switch checked={!props.file.metadata?.legendOff} onChange={show} label="Show the legend on this process" />
+      {legend.length === 0 && <p className="hint">No legend. Add one to explain the colours and shapes on the drawing.</p>}
+      {legend.map((l, i) => (
+        <div className="legend-row" key={i}>
+          <input type="checkbox" aria-label={`Show ${l.label}`} title="Show this entry" checked={!l.off} onChange={(e) => set(i, { off: e.target.checked ? undefined : true })} />
+          <button type="button" className="style-choice" aria-label={`Shape and colour of legend entry ${i + 1}`} title="Shape and colour" aria-expanded={open === i} onClick={() => setOpen(open === i ? null : i)}><Swatch shape={l.shape} color={l.color} /></button>
+          <input aria-label={`Label of legend entry ${i + 1}`} value={l.label} onChange={(e) => set(i, { label: e.target.value }, `legend:label:${i}`)} />
+          {l.shape !== 'group' && <label className="grow-toggle" title="Blocks of this kind grow to show their whole name instead of cutting it off"><input type="checkbox" aria-label={`Grow ${l.label} blocks to fit their text`} checked={!!l.grow} onChange={(e) => set(i, { grow: e.target.checked ? true : undefined })} /> Fit text</label>}
+          <button type="button" className="icon-btn small" title="Move up" aria-label={`Move legend entry ${i + 1} up`} disabled={i === 0} onClick={() => move(i, -1)}>↑</button>
+          <button type="button" className="icon-btn small" title="Move down" aria-label={`Move legend entry ${i + 1} down`} disabled={i === legend.length - 1} onClick={() => move(i, 1)}>↓</button>
+          <button type="button" className="icon-btn danger" title="Remove" aria-label={`Remove legend entry ${i + 1}`} onClick={() => (setOpen(null), change(legend.filter((_, k) => k !== i)))}><Icon name="trash" size={14} /></button>
+          {open === i && (
+            <div className="legend-look">
+              <ShapeChoices frames value={l.shape} onPick={(shape) => shape && restyle(i, { shape })} />
+              <ColourChoices value={l.color ?? ''} onPick={(color) => restyle(i, { color })} />
+              <p className="hint">{plural(blocksUsing(props.file, i).length, 'block')} on this process will change with it.</p>
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="row-actions">
+        <button type="button" className="btn small" onClick={() => change([...legend, { label: 'New entry', shape: 'task', color: '#8fd6bd' }])}><Icon name="plus" size={14} /> Add an entry</button>
+        <button type="button" className="btn small" title="Replace these entries with the default ones" onClick={() => change(structuredClone(settings.defaultLegend ?? BUILTIN_LEGEND))}>Use the default legend</button>
+        <button type="button" className="btn small" title="New processes will start with these entries" disabled={!legend.length} onClick={() => keep({ defaultLegend: structuredClone(legend) })}>Save as the default</button>
+        {settings.defaultLegend && <button type="button" className="btn small" title="Forget the saved default" onClick={() => keep({ defaultLegend: undefined })}>Restore the built-in default</button>}
+      </div>
+      <p className="hint">The default is remembered on this computer and given to every new process.</p>
+    </fieldset>
+  )
+}
+
+export function LegendDialog(props: { file: ProcessFile; onEdit(fn: (f: ProcessFile) => ProcessFile, key?: string): void; onClose(): void }) {
+  return (
+    <Dialog title="Legend" onClose={props.onClose}>
+      <LegendEditor file={props.file} onEdit={props.onEdit} />
     </Dialog>
   )
 }

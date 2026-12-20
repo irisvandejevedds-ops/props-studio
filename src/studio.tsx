@@ -4,8 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildCatalog, hasProcessLinks, lookupFor, type CatalogEntry } from './catalog'
 import { importText } from './codecs'
 import { useHistory } from './history'
+import { dayOf, keepBackup } from './backups'
+import { withRefs } from './refs'
+import { importMs, isMsDrawingPath } from './codecs/msImport'
 import { blankProcess, parseProcess, serialize, slug, uniqueId } from './model'
 import { useSettings } from './settings'
+import { withLegend } from './legend'
 import { SAMPLE_NAME, sampleFile, type Template } from './templates'
 import { BrowserAdapter } from './storage/browser'
 import { GitHubAdapter, saveConnection, type GitHubConfig } from './storage/github'
@@ -82,6 +86,9 @@ export interface SaveOptions {
 
 export function useStudio() {
   const { settings, set: setSettings } = useSettings()
+  // the legend given to processes made or brought in here
+  const standard = useRef(settings.defaultLegend)
+  standard.current = settings.defaultLegend
   const kit = useKit()
   const history = useHistory<ProcessFile>(EMPTY)
   const [meta, setMeta] = useState<DocMeta>(NONE)
@@ -100,6 +107,8 @@ export function useStudio() {
   const [catalogState, setCatalogState] = useState<'idle' | 'loading' | 'ready'>('idle')
 
   const file = history.value
+  // every block and line gets its short key as soon as anything is changed
+  const edit = useCallback<typeof history.set>((change, ...rest) => history.set((f) => withRefs(change(withRefs(f))), ...rest), [history.set])
   const dirty = meta.open && (meta.saved === null || meta.saved !== file)
 
   // Always-current copies for event handlers and timers, which would otherwise see old values.
@@ -252,6 +261,9 @@ export function useStudio() {
     return isProcessPath(p) ? p : `${p.replace(/\.json$/i, '')}.raci.json`
   }, [kit])
 
+  // the day each process was last backed up
+  const kept = useRef(new Map<string, string>())
+
   const doSave = useCallback(async (opts: SaveOptions): Promise<boolean> => {
     let { file: snapshot } = latest.current
     const { meta: m, adapter: ad, entries: list, settings: prefs } = latest.current
@@ -307,6 +319,11 @@ export function useStudio() {
       }
       catalogCache.current.set(path, { path, revision: result.revision, file: snapshot })
       lastSaved.current = { path, doc: snapshot }
+      // back up what was just replaced, once a day; never let this get in the way of the save itself
+      if (ad.autosave && m.saved && path === m.path && kept.current.get(path) !== dayOf(Date.now())) {
+        kept.current.set(path, dayOf(Date.now()))
+        void keepBackup(ad, path, serialize(m.saved)).catch(() => kept.current.delete(path!))
+      }
       upsert(path, result.revision)
       if (docToken.current === token) {
         setMeta((cur) => (cur.open ? { ...cur, path, revision: result.revision, saved: snapshot } : cur))
@@ -430,6 +447,23 @@ export function useStudio() {
     }
   }, [loadWorkspace])
 
+  // a folder of Visio and Excel files that has not been imported yet
+  const [msSource, setMsSource] = useState(false)
+  const [importing, setImporting] = useState<{ done: number; what: string }>()
+  useEffect(() => {
+    let alive = true
+    setMsSource(false)
+    if (adapter instanceof LocalDirectoryAdapter) {
+      void adapter.filesIn('Process Map Review_00').then((names) => {
+        const found = names.some((n) => isMsDrawingPath(`Process Map Review_00/${n}`)) && !entries.some((e) => /^00-.*\.raci\.json$/i.test(e.path))
+        if (alive) setMsSource(found)
+      }).catch(() => undefined)
+    }
+    return () => {
+      alive = false
+    }
+  }, [adapter, entries])
+
   const activate = useCallback(async (next: StorageAdapter, opts: { openLast?: boolean } = {}) => {
     const token = ++wsToken.current
     docToken.current++
@@ -489,6 +523,43 @@ export function useStudio() {
     browser.current ??= await BrowserAdapter.open()
     await activate(browser.current, { openLast: true })
   }, [guard, activate])
+
+  /** Turns the open folder of Microsoft files into process files in a second, empty folder, and opens that. */
+  const importMsFolder = useCallback(async () => {
+    const from = latest.current.adapter
+    if (!(from instanceof LocalDirectoryAdapter)) return
+    try {
+      // the folder picker has to come straight from the click
+      const to = await LocalDirectoryAdapter.pick()
+      if (!(await to.isEmpty())) return void kit.toast(`“${to.label}” already has files in it. Choose or make an empty folder; your originals stay where they are.`, 'error')
+      if (!(await guard())) return
+      // a frame for the bar to be drawn between heavy steps
+      const show = (done: number, what: string) => new Promise<void>((res) => (setImporting({ done, what }), setTimeout(res, 30)))
+      await show(0, 'Reading your files')
+      const source = await from.readAll()
+      const { files } = await importMs(source, from.label, (done, what) => show(0.05 + done * 0.65, what))
+      let written = 0
+      // the processes first; a copy of a record with a very long name may be refused by Windows, and is still in the zip
+      const skipped: string[] = []
+      for (const [path, data] of [...files].sort(([a], [b]) => Number(a.startsWith('records/')) - Number(b.startsWith('records/')))) {
+        await show(0.7 + (0.3 * written++) / files.size, `Writing ${written} of ${files.size}`)
+        try {
+          await to.writeBytes(path, data)
+        } catch (e) {
+          if (!path.startsWith('records/')) throw e
+          skipped.push(path)
+        }
+      }
+      await rememberFolder(to.root)
+      await activate(to, { openLast: true })
+      if (skipped.length) kit.toast(`Imported, but ${skipped.length} document(s) could not be copied under records/ (the path is too long for Windows). They are inside originals.zip.`, 'error')
+      else kit.toast(`Imported into “${to.label}”. import-report.md there says what was brought in.`, 'success')
+    } catch (e) {
+      if (!aborted(e)) kit.toast(describeError(e), 'error')
+    } finally {
+      setImporting(undefined)
+    }
+  }, [guard, activate, kit])
 
   const openFolder = useCallback(async (recent?: RecentFolder) => {
     if (!(await guard())) return
@@ -591,7 +662,7 @@ export function useStudio() {
   const newProcess = useCallback(async (template: Template, name: string, folder = ''): Promise<string | false> => {
     if (!(await guard())) return false
     const title = name.trim() || 'New process'
-    const built = template.build(title)
+    const built = withLegend(template.build(title), standard.current)
     const id = await freshId(built.id)
     const made = id === built.id ? built : { ...built, id }
     load(made, { path: freePath(latest.current.entries, folder, title), saved: null })
@@ -602,7 +673,7 @@ export function useStudio() {
   const adopt = useCallback(async (next: ProcessFile, hint: string, folder = '') => {
     if (!(await guard())) return false
     const id = await freshId(next.id)
-    load(id === next.id ? next : { ...next, id }, { path: freePath(latest.current.entries, folder, next.name ?? hint), saved: null })
+    load(withLegend(id === next.id ? next : { ...next, id }, standard.current), { path: freePath(latest.current.entries, folder, next.name ?? hint), saved: null })
     return true
   }, [guard, load, freshId])
 
@@ -701,6 +772,45 @@ export function useStudio() {
     upsert(path, done.revision)
   }, [upsert])
 
+  /** Every process in the workspace as it is now; the open one comes from the editor, so unsaved edits count. */
+  const listProcesses = useCallback(async (): Promise<{ path: string; file: ProcessFile }[]> => {
+    const { adapter: ad, entries: list, meta: m, file: current } = latest.current
+    if (!ad) return []
+    const out: { path: string; file: ProcessFile }[] = []
+    for (const e of list.filter((x) => isProcessPath(x.path))) {
+      if (m.open && m.path === e.path) {
+        out.push({ path: e.path, file: current })
+        continue
+      }
+      try {
+        out.push({ path: e.path, file: parseProcess((await ad.read(e.path)).content) })
+      } catch {
+        /* a file that does not open is left out */
+      }
+    }
+    if (m.open && m.path && !out.some((o) => o.path === m.path)) out.push({ path: m.path, file: current })
+    return out
+  }, [])
+
+  /** Changes a process by path: the open one as an edit that can be undone, any other written straight to the workspace. */
+  const patchProcess = useCallback(async (path: string, change: (f: ProcessFile) => ProcessFile, message: string): Promise<boolean> => {
+    const { adapter: ad, meta: m } = latest.current
+    if (!ad) return false
+    if (m.open && m.path === path) {
+      history.set(change)
+      return true
+    }
+    try {
+      const read = await ad.read(path)
+      const done = await ad.write(path, serialize(change(parseProcess(read.content))), { message, revision: read.revision })
+      upsert(path, done.revision)
+      return true
+    } catch (e) {
+      kit.toast(`Could not update ${basename(path)}: ${describeError(e)}`, 'error')
+      return false
+    }
+  }, [history.set, kit, upsert])
+
   // ---- automatic saving, warnings, and changes made outside ----
 
   useEffect(() => {
@@ -748,7 +858,7 @@ export function useStudio() {
   }, [kit, load])
 
   useEffect(() => {
-    document.title = meta.open ? `${dirty ? '• ' : ''}${file.name ?? file.id} · Process RACI Studio` : 'Process RACI Studio'
+    document.title = meta.open ? `${dirty ? '• ' : ''}${file.name ?? file.id} · Props Studio` : 'Props Studio'
   }, [meta.open, dirty, file.name, file.id])
 
   const status: SaveStatus = saving ? 'saving' : saveError ? 'failed' : dirty ? 'unsaved' : 'saved'
@@ -759,7 +869,7 @@ export function useStudio() {
     open: meta.open,
     file,
     getFile: () => latest.current.file,
-    edit: history.set,
+    edit,
     undo: history.undo,
     redo: history.redo,
     canUndo: history.canUndo,
@@ -801,8 +911,13 @@ export function useStudio() {
     catalogLoading: catalogState === 'loading',
     ensureCatalog,
     lookup: catalogState === 'ready' ? lookupFor(catalog) : undefined,
+    listProcesses,
+    patchProcess,
     openBrowserStore,
     openFolder,
+    msSource,
+    importMsFolder,
+    importing,
     connectGitHub,
   }
 }

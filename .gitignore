@@ -2,3 +2,4 @@ node_modules/
 dist/
 __pycache__/
 .unit-build/
+.script-build/

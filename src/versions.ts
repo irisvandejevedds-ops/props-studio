@@ -1,6 +1,7 @@
 // Version history of a process, kept as snapshots. Pure: the history is a value, and every function returns a new one.
 // Where the history is kept (a file beside the process, git commits) is the storage layer's business.
 import { diffProcess, type ProcessDiff } from './diff'
+import { withoutRefs } from './refs'
 import type { ProcessFile } from './types'
 
 /** Notes on lines of the change log, by the line's key (see changelog.ts). */
@@ -41,7 +42,7 @@ export const latestVersion = (h: HistoryFile): VersionEntry | undefined => h.ver
 
 const canon = (f: ProcessFile) => JSON.stringify(f)
 /** True when two process files hold the same content, whatever order their keys came in. */
-export const sameProcess = (a: ProcessFile, b: ProcessFile) => canon(sortKeys(a)) === canon(sortKeys(b))
+export const sameProcess = (a: ProcessFile, b: ProcessFile) => canon(sortKeys(withoutRefs(a))) === canon(sortKeys(withoutRefs(b)))
 function sortKeys(v: unknown): ProcessFile {
   const walk = (x: unknown): unknown =>
     Array.isArray(x) ? x.map(walk) : x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, walk((x as Record<string, unknown>)[k])])) : x

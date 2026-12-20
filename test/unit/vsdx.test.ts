@@ -1,12 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { strToU8, unzipSync, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import sample from '../../src/sample.raci.json'
 import { tidy, type ProcessFile } from '../../src/model'
 import { fromRaciCsv } from '../../src/codecs/csv'
-import { fromVsdx, toVsdx } from '../../src/codecs/vsdx'
+import { fromVsdx, toVsdx, toVsdxSet, vsdxPages } from '../../src/codecs/vsdx'
 import { kid, kids, parseXml, type XNode } from '../../src/codecs/xml'
 import type { ExportNote } from '../../src/changelog'
+import { BUILTIN_LEGEND } from '../../src/legend'
 
 const base = (): ProcessFile => tidy(JSON.parse(JSON.stringify(sample)) as ProcessFile)
 
@@ -100,7 +101,7 @@ test('a cross-functional flowchart from Visio: lanes from the swimlane shapes, s
     ${box(12, 2, 6.5, 4.5, 'Approved?')}
     ${box(13, 1, 6.5, 1.5, 'Review terms', data([['Responsible', 'Counsel, Paralegal']]))}
     ${box(14, 5, 9, 4.5, 'Done')}
-    ${line(20, 10, 11)}${line(21, 11, 12)}${line(22, 12, 14, 'Yes')}${line(23, 12, 13, 'Needs review')}${line(24, 12, 13, '', { BeginArrow: 13, EndArrow: 0 })}${line(25, 0, 0)}
+    ${line(20, 10, 11)}${line(21, 11, 12)}${line(22, 12, 14, 'Yes')}${line(23, 12, 13, 'Needs review')}${line(24, 12, 13, '', { BeginArrow: 13, EndArrow: 0 })}${line(25, 0, 0, '', { BeginX: 20, EndX: 22 })}
   </Shapes><Connects>
     <Connect FromSheet="20" FromCell="BeginX" FromPart="9" ToSheet="10" ToCell="PinX" ToPart="3"/><Connect FromSheet="20" FromCell="EndX" FromPart="12" ToSheet="11" ToCell="PinX" ToPart="3"/>
     <Connect FromSheet="21" FromCell="BeginX" FromPart="9" ToSheet="11" ToCell="PinX" ToPart="3"/><Connect FromSheet="21" FromCell="EndX" FromPart="12" ToSheet="12" ToCell="PinX" ToPart="3"/>
@@ -248,6 +249,17 @@ test('a process written as a drawing and read back keeps its steps, links, lanes
   }
   const edge = (p: ProcessFile) => p.edges.map((e) => `${label(p, e.source)} > ${label(p, e.target)} ${e.label ?? e.condition ?? ''}`.trim()).sort()
   assert.deepEqual(edge(back), edge(f).map((s) => s))
+})
+
+test('a legend and a title above the diagram do not slide the steps off their lanes', () => {
+  const plain = base()
+  const dressed: ProcessFile = { ...plain, title: 'Invoice approval, as drawn', legend: structuredClone(BUILTIN_LEGEND) }
+  const laneName = (p: ProcessFile, id?: string) => p.lanes?.find((l) => l.id === id)?.name
+  for (const f of [plain, dressed]) {
+    const back = fromVsdx(toVsdx(f).bytes, 'Back').file
+    assert.deepEqual(back.lanes!.map((l) => l.name), f.lanes!.map((l) => l.name))
+    for (const n of f.nodes) assert.equal(laneName(back, back.nodes.find((x) => x.id === n.id)?.lane), laneName(f, n.lane), `${n.label}: lane`)
+  }
 })
 
 test('awkward text survives a trip through a drawing', () => {
@@ -416,9 +428,12 @@ test('a document and a sub-process are drawn as Visio shapes, with their files a
   assert.ok(wavy.every(([x, y]) => x >= 0 && x <= 1 && y >= 0 && y <= 1), 'and every one is inside the box')
   assert.deepEqual([wavy[0], wavy[wavy.length - 1]], [wavy[0], wavy[0]], 'the outline is closed')
   assert.ok(new Set(wavy.filter(([x]) => x > 0 && x < 1).map(([, y]) => y)).size > 3, 'the bottom edge is not straight')
-  const bars = outline(sub)
-  assert.deepEqual([bars[0], bars[bars.length - 1]], [bars[0], bars[0]], 'the outline is closed')
-  assert.equal(new Set(bars.map(([x]) => x)).size, 4, 'two bars, so four distinct x positions: both sides and both bars')
+  // the box is one geometry section and each bar is another, as in Visio's own Subprocess shape
+  const parts = kids(sub, 'Section').filter((s) => s.attrs.N === 'Geometry').map((g) => kids(g, 'Row').map((r) => [Number(kids(r, 'Cell')[0].attrs.V), Number(kids(r, 'Cell')[1].attrs.V)]))
+  const box = parts[0]
+  assert.deepEqual([box[0], box[box.length - 1]], [box[0], box[0]], 'the outline is closed')
+  assert.equal(parts.length, 3, 'the box and two bars')
+  assert.equal(new Set(parts.flat().map(([x]) => x)).size, 4, 'two bars, so four distinct x positions: both sides and both bars')
 
   // read back
   const back = fromVsdx(bytes, 'Back').file
@@ -462,3 +477,39 @@ test('in a drawing from Visio, Document and Subprocess shapes keep their type an
   assert.equal(by('Packing slips').subprocess, undefined, 'a Process field on a shape that is not a sub-process is just a field')
   assert.deepEqual(by('Packing slips').metadata, { Process: 'not a process' })
 })
+
+test('a line that is not glued is joined by where it sits, and several processes become several pages', () => {
+  const a: ProcessFile = {
+    schemaVersion: 1, id: 'a', name: 'First', title: '01 First process', roles: [],
+    legend: [{ label: 'Core Process', shape: 'subprocess', color: '#b7dd79' }, { label: 'Database', shape: 'database' }],
+    metadata: { drawing: { page: '01 First' } },
+    nodes: [
+      { id: 'x', type: 'task', label: 'Collect', metadata: { box: { x: 1, y: 3, w: 2, h: 1 }, look: { shape: 'subprocess', color: '#b7dd79' } } },
+      { id: 'y', type: 'task', label: 'File', metadata: { box: { x: 6, y: 3, w: 2, h: 1 } } },
+    ],
+    edges: [{ id: 'e1', source: 'x', target: 'y' }],
+  }
+  const b: ProcessFile = { schemaVersion: 1, id: 'b', name: 'Second', roles: [], nodes: [{ id: 'z', type: 'task', label: 'Alone' }], edges: [] }
+  const { bytes } = toVsdxSet([a, b])
+  const pages = vsdxPages(bytes)
+  assert.deepEqual(pages.map((p) => p.name), ['01 First', 'Second'])
+  // forget the glue: the line still touches both boxes
+  const loose = drawingLinks(bytes)
+  assert.deepEqual(loose, [['Collect', 'File']])
+  const back = fromVsdx(bytes, 'First', { page: 0 }).file
+  assert.equal(back.title, '01 First process')
+  assert.deepEqual(back.legend, a.legend)
+  assert.deepEqual(back.nodes.map((n) => n.label), ['Collect', 'File'])
+  // a shape drawn as a sub-process is a sub-process step here (its shape comes with its type), and keeps its colour
+  assert.equal(back.nodes[0].type, 'process')
+  assert.deepEqual(back.nodes[0].metadata?.look, { color: '#b7dd79' })
+})
+
+/** The links of the first page once every Connect record is thrown away. */
+function drawingLinks(bytes: Uint8Array): string[][] {
+  const parts = unzipSync(bytes)
+  parts['visio/pages/page1.xml'] = strToU8(strFromU8(parts['visio/pages/page1.xml']!).replace(/<Connects>.*<\/Connects>/, ''))
+  const { file } = fromVsdx(zipSync(parts), 'x', { page: 0 })
+  const name = (id: string) => file.nodes.find((n) => n.id === id)!.label
+  return file.edges.map((e) => [name(e.source), name(e.target)])
+}

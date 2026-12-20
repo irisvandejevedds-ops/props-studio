@@ -131,7 +131,7 @@ test('a document or a process step takes part in the RACI like a task', () => {
   assert.ok(checks.includes('raci.noResponsible'))
   assert.ok(checks.includes('rec.noLocation'))
   f = updateStep(f, added.id, (s) => addAttachment({ ...s, raci: { R: ['clerk'], A: ['mgr'] } }, { url: 'https://example.com/contract' }))
-  assert.deepEqual(validate(f).filter((i) => i.step === added.id).map((i) => i.rule), ['map.unconnected'], 'a document nobody links to is still flagged')
+  assert.deepEqual(validate(f).filter((i) => i.step === added.id).map((i) => i.rule), [], 'a document nobody links to is fine: a record does not have to sit in the flow')
   f = addLink(f, 'check', added.id)
   assert.deepEqual(validate(f).filter((i) => i.step === added.id), [])
   // "Nobody can edit" is off until someone asks for it

@@ -1,5 +1,5 @@
 // Checks on a process that do not stop it loading: RACI rules and map quality. Each rule can be switched off.
-import { needsRaci, type ProcessFile, type Step } from './types'
+import { isNeighbour, needsRaci, type ProcessFile, type Step } from './types'
 
 export type RuleId =
   | 'raci.noAccountable' | 'raci.manyAccountable' | 'raci.noResponsible' | 'raci.laneMismatch' | 'raci.unusedRole'
@@ -58,7 +58,8 @@ export function validate(file: ProcessFile, cfg?: RuleConfig, lookup?: ProcessLo
     if (needsRaci(s)) {
       const a = s.raci?.A?.length ?? 0
       const r = s.raci?.R ?? []
-      if (a === 0) add('raci.noAccountable', 'No Accountable', { step: s.id })
+      // a document is looked after by whoever is Responsible for it, so it is not asked for an Accountable as well
+      if (a === 0 && s.type !== 'document') add('raci.noAccountable', 'No Accountable', { step: s.id })
       if (a > 1) add('raci.manyAccountable', 'More than one Accountable', { step: s.id })
       if (r.length === 0) add('raci.noResponsible', 'No Responsible', { step: s.id })
       const lane = file.lanes?.find((l) => l.id === s.lane)
@@ -102,10 +103,17 @@ export function validate(file: ProcessFile, cfg?: RuleConfig, lookup?: ProcessLo
   const queue = [...reached]
   while (queue.length) for (const t of out_.get(queue.pop()!) ?? []) if (!reached.has(t)) (reached.add(t), queue.push(t))
   for (const s of file.nodes) {
+    // a document block is a record kept beside the flow, so it need not be linked in or lead anywhere
+    if (s.type === 'document') continue
+    // a frame drawn round steps is not a step of the flow unless lines go to it
+    if (s.metadata?.kind === 'group' && !out_.get(s.id)?.length && !in_.get(s.id)?.length) continue
+    // a step inside a group box is linked through the box
+    if (file.nodes.some((g) => g.id === s.metadata?.group && (out_.get(g.id)?.length || in_.get(g.id)?.length))) continue
     const none = !out_.get(s.id)?.length && !in_.get(s.id)?.length
     if (none && file.nodes.length > 1) add('map.unconnected', `${name(s)} has no links`, { step: s.id })
-    else if (starts.length && !reached.has(s.id) && s.type !== 'document') add('map.unreachable', `${name(s)} cannot be reached from a start step`, { step: s.id })
-    if (!none && s.type !== 'end' && s.type !== 'document' && !out_.get(s.id)?.length) add('map.deadEnd', `${name(s)} leads nowhere`, { step: s.id })
+    else if (starts.length && !reached.has(s.id)) add('map.unreachable', `${name(s)} cannot be reached from a start step`, { step: s.id })
+    // a step that opens another process may be where this one stops
+    if (!none && s.type !== 'end' && !isNeighbour(s) && !s.subprocess && !out_.get(s.id)?.length) add('map.deadEnd', `${name(s)} leads nowhere`, { step: s.id })
     if (s.type === 'decision') {
       const outs = file.edges.filter((e) => e.source === s.id)
       if (outs.length < 2) add('map.decisionBranches', `${name(s)} needs at least two branches`, { step: s.id })

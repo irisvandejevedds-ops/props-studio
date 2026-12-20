@@ -1,6 +1,6 @@
 {
-  "name": "process-raci-studio",
-  "version": "2.0.0",
+  "name": "props-studio",
+  "version": "2.1.0",
   "description": "Swimlane process maps and RACI matrices, stored as one JSON file per process.",
   "main": "index.js",
   "scripts": {

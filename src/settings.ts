@@ -1,6 +1,7 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { themeVars, type Colors, type Corners, type Mode } from './theme'
 import type { RuleConfig } from './validate'
+import type { LegendItem } from './types'
 
 export type Theme = 'system' | 'light' | 'dark'
 export type Accent = 'teal' | 'blue' | 'violet' | 'rose' | 'amber' | 'green'
@@ -16,7 +17,10 @@ export interface Settings {
   /** colours changed by hand, kept apart for light and dark */
   colors: Record<Mode, Colors>
   density: 'comfortable' | 'compact'
-  textSize: 'normal' | 'large'
+  /** the size of the app's own text, in percent */
+  textSize: number
+  /** the size of the text on blocks in pixels, or fitted to each process */
+  blockText: number | 'auto'
   edgeStyle: 'smoothstep' | 'bezier' | 'straight'
   /** what a step shows beneath its name on the diagram */
   nodeDetail: 'none' | 'responsible' | 'raci'
@@ -33,7 +37,16 @@ export interface Settings {
   drawer?: boolean
   panel: boolean
   panelWidth: number
+  /** the file list's width */
+  explorerWidth: number
+  /** the comments panel beside the side panel; undefined means "open when the window is wide" */
+  comments?: boolean
+  commentsWidth: number
   lastPath?: string
+  /** the legend new processes start with; undefined means the one that comes with the app */
+  defaultLegend?: LegendItem[]
+  /** the name put on comments written here */
+  author?: string
 }
 
 export const DEFAULTS: Settings = {
@@ -43,7 +56,8 @@ export const DEFAULTS: Settings = {
   palette: 'studio',
   colors: { light: {}, dark: {} },
   density: 'comfortable',
-  textSize: 'normal',
+  textSize: 100,
+  blockText: 'auto',
   edgeStyle: 'smoothstep',
   nodeDetail: 'responsible',
   snap: false,
@@ -56,6 +70,8 @@ export const DEFAULTS: Settings = {
   rules: {},
   panel: true,
   panelWidth: 460,
+  explorerWidth: 280,
+  commentsWidth: 340,
 }
 
 const KEY = 'raci.settings.v1'
@@ -69,6 +85,8 @@ function read(): Settings {
     merged.colors = c && typeof c === 'object' && ok((c as Record<string, unknown>).light) && ok((c as Record<string, unknown>).dark) ? (c as Settings['colors']) : { light: {}, dark: {} }
     if (!['sharp', 'soft', 'round'].includes(merged.corners)) merged.corners = DEFAULTS.corners
     if (!['folders', 'groups'].includes(merged.explorerView)) merged.explorerView = DEFAULTS.explorerView
+    // saved before text size was a number
+    if (typeof merged.textSize !== 'number') merged.textSize = (merged.textSize as unknown) === 'large' ? 118 : 100
     return merged
   } catch {
     return DEFAULTS
@@ -109,7 +127,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     else el.dataset.theme = settings.theme
     el.dataset.accent = settings.accent
     el.dataset.density = settings.density
-    el.dataset.text = settings.textSize
+    el.style.fontSize = settings.textSize === 100 ? '' : `${(14 * settings.textSize) / 100}px`
     el.dataset.corners = settings.corners
     applyLook(settings)
     if (settings.theme !== 'system') return

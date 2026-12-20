@@ -1,4 +1,4 @@
-Product & Technical Brief: Process–RACI Studio
+Product & Technical Brief: Props Studio (originally Process–RACI Studio)
 1. Executive Summary & Feasibility
 Building a unified tool to view, edit, validate, and convert linked process diagrams and RACI matrices across Windows, Linux, GitHub, Obsidian, and Notion is viable when architected as a single local-first web core with thin storage adapters.
 v1 Focus (Windows + GitHub): Delivers immediate local folder and repository workflows using a shared TypeScript/React core.

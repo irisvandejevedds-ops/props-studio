@@ -41,8 +41,8 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def serve():
-    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(DIST)))
+def serve(directory=None):
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(directory or DIST)))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
@@ -110,9 +110,38 @@ class App:
         b = loc.bounding_box()
         return b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
 
-    def pick(self, id):
+    def in_view(self, id):
+        """Is the step on the visible part of the diagram, not off to the side or under a wide panel?"""
+        return self.pg.evaluate(
+            """(id) => {
+              const n = document.querySelector(`.react-flow__node-step[data-id="${id}"] .step`)
+              const wrap = document.querySelector('.canvas-wrap')
+              if (!n || !wrap) return false
+              const r = n.getBoundingClientRect(), c = wrap.getBoundingClientRect()
+              const x = r.left + r.width / 2, y = r.top + r.height / 2
+              if (x < c.left || x > c.right || y < c.top || y > c.bottom) return false
+              const top = document.elementFromPoint(x, y)
+              return !!top && n.contains(top)
+            }""",
+            id,
+        )
+
+    def pick(self, id, stay=False):
+        """Click a step. Clicking only selects it and the panel keeps its tab; unless stay is set the Details tab is opened too.
+        A wide Records panel squeezes the diagram, so a step that is out of sight is brought back with Fit first, as a person would."""
+        if self.node(id).count() and not self.in_view(id):
+            self.pg.get_by_role("button", name="Fit the diagram in the window").click()
+            self.pg.wait_for_timeout(450)
         self.node(id).locator(".step").click()
         self.pg.wait_for_timeout(150)
+        if not stay:
+            self.show_details()
+
+    def show_details(self):
+        tab = self.pg.get_by_role("tab", name="Details")
+        if tab.count() and tab.first.is_visible() and tab.first.get_attribute("aria-selected") != "true":
+            tab.first.click()
+            self.pg.wait_for_timeout(100)
 
     def click_edge(self, id, button="left"):
         """Click a link at the middle of its line (the line's bounding box centre can be off the line)."""
@@ -219,8 +248,12 @@ def core(app):
     app.pg.screenshot(path=str(SHOTS / "core-1-open.png"))
 
     # select and edit a step
+    app.pick("check", stay=True)
+    check("clicking a step selects it and leaves the open tab alone", app.pg.get_by_role("tab", name="RACI").get_attribute("aria-selected") == "true" and app.pg.locator(".step.active").count() == 1)
+    check("its row is marked in the RACI table", app.pg.locator(".matrix tr.sel").count() == 1 and app.pg.locator(".matrix tr.sel").get_attribute("data-row") == "check", app.pg.locator(".matrix tr.sel").count())
+    app.key("Enter")
+    check("Enter opens its details with the name ready to edit", app.pg.get_by_role("tab", name="Details").get_attribute("aria-selected") == "true" and app.pg.locator("#f-label").input_value() == "Check invoice" and app.pg.evaluate("document.activeElement && document.activeElement.id") == "f-label")
     app.pick("check")
-    check("clicking a step opens its details", app.pg.get_by_role("tab", name="Details").get_attribute("aria-selected") == "true" and app.pg.locator("#f-label").input_value() == "Check invoice")
     check("the selected step shows connection handles", app.node("check").locator(".react-flow__handle").count() == 4)
     app.pg.locator("#f-label").fill("Check the invoice")
     app.pg.wait_for_timeout(200)
@@ -331,7 +364,9 @@ def connect(app):
     app.pg.get_by_role("button", name="Fit the diagram in the window").click()
     app.pg.wait_for_timeout(500)
     app.click_edge("e2")
-    check("clicking a link opens link details", app.pg.locator('[aria-label="Link details"]').count() == 1)
+    check("clicking a link selects it", app.pg.locator('.react-flow__edge.selected[data-id="e2"]').count() == 1)
+    app.show_details()
+    check("and the Details tab shows the link", app.pg.locator('[aria-label="Link details"]').count() == 1)
     e2 = app.edges()
     app.pg.locator("#f-link-label").fill("Fast track")
     app.pg.wait_for_timeout(200)
@@ -506,8 +541,8 @@ def importexport(app):
     app.pg.locator("button", has_text="Semicolon").click()
     check("the separator can be changed", ";" in pre().splitlines()[0] and "," not in pre().splitlines()[0].replace("AP Clerk", ""), pre().splitlines()[0])
     app.pg.locator("button", has_text="Comma").first.click()
-    fmt("Task board")
-    check("the task board lists the steps", "Check invoice" in pre() and "Post payment" in pre(), pre()[:300])
+    fmt("monday.com board (CSV)")
+    check("the board file lists the steps", "Check invoice" in pre() and "Post payment" in pre(), pre()[:300])
     app.pg.screenshot(path=str(SHOTS / "export-board.png"))
     fmt("Diagram picture (SVG)")
     check("the SVG shows a preview picture", app.pg.locator('.export-preview img[alt="Preview of the diagram"]').count() == 1)
@@ -538,7 +573,8 @@ def settings(app):
     """Appearance and behaviour settings apply at once, survive a reload, and can be reset."""
     app.open()
     dset = lambda attr: app.pg.evaluate(f"document.documentElement.dataset.{attr} ?? null")
-    check("defaults: follows the device theme, teal, comfortable, normal text", dset("theme") is None and dset("accent") == "teal" and dset("density") == "comfortable" and dset("text") == "normal", [dset(a) for a in ("theme", "accent", "density", "text")])
+    html_size = lambda: app.pg.evaluate("document.documentElement.style.fontSize")
+    check("defaults: follows the device theme, teal, comfortable, normal text", dset("theme") is None and dset("accent") == "teal" and dset("density") == "comfortable" and html_size() == "", [dset(a) for a in ("theme", "accent", "density")] + [html_size()])
     light_bg = app.pg.evaluate("getComputedStyle(document.body).backgroundColor")
     base_font = app.pg.evaluate("parseFloat(getComputedStyle(document.body).fontSize)")
     app.menu("More", "^Settings")
@@ -552,8 +588,13 @@ def settings(app):
     check("an accent colour can be chosen", dset("accent") == "violet")
     pick("Spacing", "Compact")
     check("spacing can be compact", dset("density") == "compact")
-    pick("Text size", "Large")
-    check("text can be larger", dset("text") == "large" and app.pg.evaluate("parseFloat(getComputedStyle(document.body).fontSize)") > base_font, (base_font, app.pg.evaluate("parseFloat(getComputedStyle(document.body).fontSize)")))
+    slider = app.dialog().get_by_role("slider", name="Text size")
+    check("the text size is a slider that starts at 100%", slider.input_value() == "100" and "Text size, 100%" in app.dialog().inner_text())
+    slider.focus()
+    for _ in range(5):
+        app.pg.keyboard.press("ArrowRight")
+    app.pg.wait_for_timeout(200)
+    check("text can be larger", html_size() == "17.5px" and "Text size, 125%" in app.dialog().inner_text() and app.pg.evaluate("parseFloat(getComputedStyle(document.body).fontSize)") > base_font, (html_size(), base_font, app.pg.evaluate("parseFloat(getComputedStyle(document.body).fontSize)")))
     pick("Link lines", "Curved")
     app.pg.wait_for_timeout(200)
     check("link lines can be curved", app.pg.locator(".react-flow__edge-default").count() == 6, app.pg.locator(".react-flow__edge-default").count())
@@ -592,12 +633,12 @@ def settings(app):
 
     # it all survives a reload
     app.reload()
-    check("settings survive a reload", dset("theme") == "dark" and dset("accent") == "violet" and dset("density") == "compact" and dset("text") == "large")
+    check("settings survive a reload", dset("theme") == "dark" and dset("accent") == "violet" and dset("density") == "compact" and html_size() == "17.5px")
     check("so do the diagram options", app.pg.locator(".react-flow__minimap").count() == 1)
     app.menu("More", "^Settings")
     app.dialog().get_by_role("button", name="Reset all settings").click()
     app.pg.wait_for_timeout(300)
-    check("Reset puts everything back", dset("theme") is None and dset("accent") == "teal" and dset("density") == "comfortable" and dset("text") == "normal" and app.pg.locator(".react-flow__minimap").count() == 0)
+    check("Reset puts everything back", dset("theme") is None and dset("accent") == "teal" and dset("density") == "comfortable" and html_size() == "" and app.pg.locator(".react-flow__minimap").count() == 0)
     app.dialog().get_by_role("button", name="Done").click()
     check("no console errors", not app.errors, app.errors)
 
@@ -1325,16 +1366,19 @@ def details(app):
     app.pg.get_by_label("New field name").fill("ticket")
     app.pg.get_by_label("New field value").fill("ABC-1")
     app.pg.get_by_role("button", name="Add field").click()
-    m = app.step(app.doc(), "post")["metadata"]
+    # the block's own key (metadata.ref) is bookkeeping, not one of the fields
+    extra = lambda: {k: v for k, v in app.step(app.doc(), "post")["metadata"].items() if k != "ref"}
+    m = extra()
     check("extra fields are edited and added", m == {"system": "SAP", "ticket": "ABC-1"}, m)
     app.pick("post")
     app.pg.get_by_role("button", name="Remove system").click()
-    check("and removed", app.step(app.doc(), "post")["metadata"] == {"ticket": "ABC-1"})
+    check("and removed", extra() == {"ticket": "ABC-1"}, extra())
 
     # a link's own panel
     app.key("Escape")
     app.click_edge("e2")
-    check("clicking a link shows its details", app.pg.locator('[aria-label="Link details"]').count() == 1)
+    app.show_details()
+    check("a clicked link shows its details", app.pg.locator('[aria-label="Link details"]').count() == 1)
     app.pg.locator("#f-link-condition").fill("amount over 1000")
     app.pg.get_by_role("button", name="Reverse direction").click()
     app.pg.wait_for_timeout(250)
@@ -1753,7 +1797,8 @@ def records(app):
     check("an unnamed process step takes the process name", p["label"] == "Payments", p["label"])
     details()
     check("the diagram says which process it stands for", "Payments" in app.node(proc_id).inner_text())
-    check("and offers to open it", app.pg.get_by_role("button", name=re.compile("^Open Payments")).count() == 1)
+    check("and offers to open it", app.pg.locator(".panel").get_by_role("button", name=re.compile("^Open Payments")).count() == 1)
+    check("and the block carries a marker that opens it", app.node(proc_id).locator("button.step-opens").count() == 1 and app.node(proc_id).locator("button.step-opens").is_enabled())
     check("no problem is reported for a process that exists", not any("not in the workspace" in t for t in app.pg.locator(".issues").all_inner_texts()))
 
     # ---- hand-offs: the end of this process to the start of another, and to a document in it
@@ -2611,9 +2656,9 @@ def phone(app):
     app.pg.wait_for_timeout(250)
     check("tapping a step selects it", app.pg.locator(".react-flow__node-step.selected").get_attribute("data-id") == "check", app.pg.locator(".react-flow__node-step.selected").count())
     tabs = app.pg.get_by_role("tab")
-    check("tabs are reachable", tabs.count() == 6 and all(tabs.nth(i).is_visible() for i in range(6)), tabs.count())
+    check("tabs are reachable", tabs.count() == 7 and all(tabs.nth(i).is_visible() for i in range(7)), tabs.count())
     # the row of tabs scrolls sideways when it is wider than the screen; each tab can be brought into view and tapped
-    check("and each one can be scrolled to", all(app.pg.evaluate("(el) => { el.scrollIntoView({ inline: 'nearest' }); const r = el.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1 }", tabs.nth(i).element_handle()) for i in range(6)))
+    check("and each one can be scrolled to", all(app.pg.evaluate("(el) => { el.scrollIntoView({ inline: 'nearest' }); const r = el.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1 }", tabs.nth(i).element_handle()) for i in range(7)))
     app.tab("RACI")
     app.pg.screenshot(path=str(SHOTS / "phone-matrix.png"))
     check("the RACI table scrolls inside its panel, not the page", overflow() <= 0)
@@ -2625,7 +2670,7 @@ def phone(app):
         check(f"More has “{want}”", any(want in i for i in items), items)
     app.pg.screenshot(path=str(SHOTS / "phone-more.png"))
     check("the menu stays on the screen", app.pg.evaluate("(() => { const r = document.querySelector('[role=menu]').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight })()"))
-    app.pg.get_by_role("menuitem", name=re.compile("^Export")).tap()
+    app.pg.get_by_role("menuitem", name=re.compile("^Export…")).tap()
     app.pg.wait_for_timeout(300)
     box = app.dialog().bounding_box()
     check("a dialog fits the screen", box["x"] >= 0 and box["x"] + box["width"] <= vw + 1 and box["y"] >= 0 and box["y"] + box["height"] <= app.pg.evaluate("window.innerHeight") + 1, box)
@@ -2861,7 +2906,7 @@ def contextmenu(app):
     app.key("Escape")
     check("Escape closes it", menu().count() == 0)
     check("and leaves the step selected", selected() == ["check"])
-    check("Escape did not also deselect it", app.pg.locator('[aria-label="Step details"]').count() == 1)
+    check("Escape did not also deselect it", app.pg.locator(".step.active").count() == 1)
 
     right("check")
     item("^Decision").click()
@@ -2945,7 +2990,7 @@ def contextmenu(app):
     # a link
     app.click_edge("e2", button="right")
     check("right-clicking a link opens its menu", menu().count() == 1 and "check invoice" in menu().inner_text().lower() and "review terms" in menu().inner_text().lower(), menu().inner_text()[:80])
-    check("the link is selected", app.pg.locator('[aria-label="Link details"]').count() == 1)
+    check("the link is selected", app.pg.locator('.react-flow__edge.selected[data-id="e2"]').count() == 1)
     app.pg.screenshot(path=str(SHOTS / "context-link.png"))
     item("^Reverse").click()
     app.pg.wait_for_timeout(250)
@@ -3566,6 +3611,220 @@ def visio(app):
 
 
 # ---------------------------------------------------------------- run
+
+def one_file_page(folder):
+    """The app as the single HTML file build-portable.mjs makes (the review copy is built from that), in a folder of its own."""
+    html = (DIST / "index.html").read_text()
+    css = (DIST / "app.css").read_text()
+    js = (DIST / "app.js").read_text()
+    js = re.sub(r"</(script)", lambda m: "<\\/" + m.group(1), js, flags=re.I).replace("<!--", "\\x3C!--")
+    css = re.sub(r"</(style)", lambda m: "<\\/" + m.group(1), css, flags=re.I)
+    out = html.replace('<link rel="stylesheet" href="app.css">', "<style>\n" + css + "\n</style>").replace('<script src="app.js"></script>', "<script>\n" + js + "\n</script>")
+    assert "<style>" in out and "<script>\n" in out
+    (Path(folder) / "index.html").write_text(out)
+    for name in ("manifest.webmanifest", "sw.js", "icon-192.png", "icon-512.png"):  # build-portable.mjs puts these beside the page
+        (Path(folder) / name).write_bytes((DIST / name).read_bytes())
+
+
+@section
+def merged(app):
+    """What came in from the pull-request line, working in the merged app: hideable panels, comments, block keys, styles and the legend, frames, backups, and the review copy that goes out and comes back."""
+    import tempfile
+    app.open()
+    dock = lambda name: app.pg.locator(f'aside.dock[aria-label="{name}"]')
+    is_open = lambda name: dock(name).evaluate("e => e.classList.contains('open')")
+    mod_click = lambda key, id: (app.pg.keyboard.down(key), app.node(id).locator(".step").click(), app.pg.keyboard.up(key), app.pg.wait_for_timeout(200))
+    step_of = lambda id: app.step(app.doc(), id)
+
+    # ---- panels that hide, come back from a labelled tab, and widen
+    check("on a window this size the details panel is open and the comments wait at the edge", is_open("Details") and not is_open("Comments"))
+    dock("Comments").get_by_role("button", name=re.compile("^Comments")).click()
+    app.pg.wait_for_timeout(200)
+    check("the comments panel opens from its tab", is_open("Comments"))
+    w0 = dock("Comments").bounding_box()["width"]
+    dock("Comments").get_by_role("separator").focus()
+    app.key("ArrowLeft")
+    check("a panel can be widened from the keyboard", abs(dock("Comments").bounding_box()["width"] - (w0 + 24)) < 1.5, (w0, dock("Comments").bounding_box()["width"]))
+    dock("Comments").get_by_role("button", name="Hide").click()
+    app.pg.wait_for_timeout(200)
+    check("and hidden again, leaving its tab", not is_open("Comments") and dock("Comments").locator(".dock-rail").count() == 1)
+    dock("Comments").get_by_role("button", name=re.compile("^Comments")).click()
+    app.pg.wait_for_timeout(200)
+    app.pg.screenshot(path=str(SHOTS / "merged-docks.png"))
+
+    # ---- comments on a step, on its RACI row, and on the whole process
+    app.pick("check")
+    cm = dock("Comments")
+    check("the comments panel says what a comment would be about", "Comment on “Check invoice”" in cm.inner_text() and "(RACI)" not in cm.inner_text(), cm.inner_text()[:160])
+    app.tab("RACI")
+    check("beside the RACI table the same step means its RACI row", "Comment on “Check invoice” (RACI)" in cm.inner_text(), cm.inner_text()[:160])
+    app.show_details()
+    cm.get_by_placeholder("Add a comment").fill("Is the approval limit in the policy?")
+    cm.get_by_role("button", name=re.compile("Add comment")).click()
+    app.pg.wait_for_timeout(250)
+    ask = app.dialog()
+    check("the first comment asks, once, for the name to show beside it", ask.count() == 1 and "Your name" in ask.inner_text(), ask.inner_text()[:80])
+    ask.get_by_label("Name shown on your comments").fill("Ada Lovelace")
+    ask.get_by_role("button", name="Continue").click()
+    app.pg.wait_for_timeout(300)
+    d = app.doc()
+    cs = app.step(d, "check").get("comments", [])
+    check("a comment is kept on the step, in the file", len(cs) == 1 and cs[0]["text"] == "Is the approval limit in the policy?" and cs[0]["author"] == "Ada Lovelace" and not cs[0].get("resolved") and "about" not in cs[0], cs)
+    check("the file still matches the schema", valid(d))
+    check("the panel lists it", "approval limit" in cm.inner_text())
+    check("and the diagram marks the step with its open comments", app.node("check").locator(".step-comments").count() == 1 and app.node("check").locator(".step-comments").inner_text().strip() == "1", app.node("check").inner_text())
+    cm.get_by_role("button", name="Resolve").first.click()
+    app.pg.wait_for_timeout(250)
+    check("a comment can be resolved", app.step(app.doc(), "check")["comments"][0].get("resolved") is True)
+    check("and then it no longer counts on the diagram", app.node("check").locator(".step-comments").count() == 0)
+    cm.get_by_role("button", name="Comment on the whole process instead").click()
+    cm.get_by_placeholder("Add a comment").fill("Scope: invoices over 500 only.")
+    cm.get_by_role("button", name=re.compile("Add comment")).click()
+    app.pg.wait_for_timeout(250)
+    d = app.doc()
+    check("a comment on the whole process sits on the file itself", [c["text"] for c in d.get("comments", [])] == ["Scope: invoices over 500 only."], d.get("comments"))
+    app.key("Control+z")
+    app.key("Control+z")
+    app.key("Control+z")
+    app.pg.wait_for_timeout(200)
+
+    # ---- block keys, styles, the legend
+    app.pick("check")
+    key = app.pg.locator(".ref-bar button").inner_text().strip()
+    check("a selected block shows its key, to point at it in writing", re.fullmatch(r"B\d+", key) is not None, key)
+    check("and the key is kept in the file", (step_of("check").get("metadata") or {}).get("ref") == key, step_of("check").get("metadata"))
+    app.show_details()  # (app.doc() leaves the RACI tab showing)
+    style = app.pg.locator("fieldset.style-picker")
+    style.get_by_role("button", name="Red", exact=True).click()
+    app.pg.wait_for_timeout(250)
+    look = (step_of("check").get("metadata") or {}).get("look", {})
+    check("a colour picked in Details becomes the block's look", look.get("color") == "#ff8674", look)
+    app.show_details()  # (reading the file leaves the RACI tab showing)
+    fields = app.pg.locator("details.fields")
+    check("the block's key and look are not listed as extra fields", fields.count() == 1 and fields.locator(".field-row code").count() == 0 and fields.locator("summary").first.inner_text().strip() == "Extra fields", (fields.count(), fields.inner_text()[:120]))
+    fields.locator("summary").click()  # (closed while there are none)
+    app.pg.get_by_label("New field name").fill("ticket")
+    app.pg.get_by_label("New field value").fill("T-1")
+    app.pg.get_by_role("button", name="Add field").click()
+    app.pg.wait_for_timeout(250)
+    meta = step_of("check").get("metadata") or {}
+    check("a field added there keeps the block's key and look", meta.get("ref") == key and (meta.get("look") or {}).get("color") == "#ff8674" and meta.get("ticket") == "T-1", meta)
+    app.show_details()
+    app.pg.get_by_role("button", name="Remove ticket").click()
+    app.pg.wait_for_timeout(250)
+    meta = step_of("check").get("metadata") or {}
+    check("and so does taking it away again", meta.get("ref") == key and (meta.get("look") or {}).get("color") == "#ff8674" and "ticket" not in meta, meta)
+    app.pg.locator(".map-key .key-edit").click()
+    app.pg.wait_for_timeout(250)
+    check("the legend can be edited from the diagram", app.dialog().count() == 1 and "Legend" in app.dialog().inner_text(), app.dialog().inner_text()[:80])
+    app.key("Escape")
+    app.pg.wait_for_timeout(200)
+
+    # ---- frames round steps
+    n0 = app.nodes()
+    app.pick("received")
+    mod_click("Shift", "check")
+    app.pg.get_by_role("button", name="Group them").click()
+    app.pg.wait_for_timeout(300)
+    d = app.doc()
+    frames = [n for n in d["nodes"] if (n.get("metadata") or {}).get("kind") == "group"]
+    members = [n["id"] for n in d["nodes"] if frames and (n.get("metadata") or {}).get("group") == frames[0]["id"]]
+    check("Group them draws a frame round the picked steps", len(frames) == 1 and sorted(members) == ["check", "received"], (frames, members))
+    check("the file still matches the schema with a frame in it", valid(d))
+    app.key("Control+z")
+    app.pg.wait_for_timeout(250)
+    check("one Undo takes the frame away", not [n for n in app.doc()["nodes"] if (n.get("metadata") or {}).get("kind") == "group"])
+
+    # ---- backups: the copy kept before the first change of the day
+    app.pick("terms")
+    app.pg.locator("#f-label").fill("Review the terms")
+    app.settle()
+    app.menu("More", "^Backups and older copies")
+    dlg = app.dialog()
+    check("Backups lists the automatic copy taken before the first change", "Automatic backups (1)" in dlg.inner_text(), dlg.inner_text()[:240])
+    check("and says what changed from it to now", re.search(r"\d+ changes? from this copy to now", dlg.inner_text()) is not None, dlg.inner_text()[:400])
+    app.pg.screenshot(path=str(SHOTS / "merged-backups.png"))
+    dlg.get_by_role("button", name="Restore this copy").click()
+    app.pg.wait_for_timeout(500)
+    check("restoring puts the process back as it was", "Review terms" in app.node("terms").inner_text() and "Review the terms" not in app.node("terms").inner_text(), app.node("terms").inner_text())
+    app.key("Control+z")
+    app.pg.wait_for_timeout(300)
+    check("Undo brings the work back", "Review the terms" in app.node("terms").inner_text(), app.node("terms").inner_text())
+    app.menu("More", "^Backups and older copies")
+    check("the restore left a second backup of the work it replaced", "Automatic backups (2)" in app.dialog().inner_text(), app.dialog().inner_text()[:240])
+    app.key("Escape")
+    check("no console errors", not app.errors, app.errors)
+
+    # ---- the review copy: made from the one-file page, opened by a reviewer, and the comments come back
+    folder = tempfile.mkdtemp(prefix="one-file-")
+    one_file_page(folder)
+    srv2, url2 = serve(folder)
+    studio = App(app.ctx.browser, url2, w=1440, h=900)
+    try:
+        studio.open()
+        studio.menu("More", "^Export for review")
+        dlg = studio.dialog()
+        check("Export for review offers the processes in this workspace", "Invoice approval" in dlg.inner_text() and dlg.get_by_role("button", name="Make the review copy").is_enabled(), dlg.inner_text()[:200])
+        dlg.get_by_label("Title").fill("QA review")
+        dlg.get_by_label(re.compile("^From")).fill("Ada Lovelace")
+        dlg.get_by_label(re.compile("^A note for the reviewer")).fill("Please look at who is Accountable.")
+        with studio.pg.expect_download() as dl:
+            dlg.get_by_role("button", name="Make the review copy").click()
+        copy_path = Path(tempfile.mkdtemp(prefix="review-")) / dl.value.suggested_filename
+        dl.value.save_as(copy_path)
+        text = copy_path.read_text()
+        check("the review copy is one HTML file with the processes inside", dl.value.suggested_filename.startswith("qa-review-") and 'id="review-data"' in text and "<title>QA review · Props Studio review</title>" in text and len(text) > 200_000, (dl.value.suggested_filename, len(text)))
+        check("it carries no comments of the studio's own and no saved settings", "Is the approval limit" not in text)
+
+        rv = studio.ctx.new_page()
+        rv_errors = []
+        rv.on("pageerror", lambda e: rv_errors.append(str(e)))
+        rv.route("**/fonts.googleapis.com/**", lambda r: r.abort())
+        rv.goto(copy_path.as_uri())
+        rv.wait_for_selector(".review-app .react-flow__node-step", timeout=10000)
+        rv.wait_for_timeout(400)
+        check("the reviewer sees the diagram", rv.locator(".react-flow__node-step").count() == 6 and rv.title() == "QA review · Props Studio review", (rv.locator(".react-flow__node-step").count(), rv.title()))
+        check("with the sender's note", "Please look at who is Accountable." in rv.locator(".review-note").inner_text() and "Ada Lovelace" in rv.locator(".review-note").inner_text())
+        check("but nothing to edit it with", rv.get_by_role("button", name="Add a step").count() == 0 and rv.locator("header .btn", has_text="Export").count() == 0 and rv.locator("#f-label").count() == 0)
+        rv.locator('.react-flow__node-step[data-id="check"] .step').click()
+        rv.wait_for_timeout(250)
+        check("a click shows the step's facts", "Check invoice" in rv.locator('aside.dock[aria-label="Details"]').inner_text())
+        rv.get_by_placeholder("Add a comment").fill("Who signs off above 5000?")
+        rv.get_by_role("button", name=re.compile("Add comment")).click()
+        rv.wait_for_timeout(250)
+        rv.get_by_label("Name shown on your comments").fill("Ben Reviewer")
+        rv.get_by_role("button", name="Continue").click()
+        rv.wait_for_timeout(300)
+        check("the reviewer can comment on a step", "Who signs off above 5000?" in rv.locator('aside.dock[aria-label="Comments"]').inner_text(), rv.locator('aside.dock[aria-label="Comments"]').inner_text()[:200])
+        rv.screenshot(path=str(SHOTS / "merged-review.png"))
+        check("the button counts their comments", rv.get_by_role("button", name=re.compile(r"^Send my comments \(1\)")).count() == 1, rv.locator("header.bar").inner_text())
+        with rv.expect_download() as dl2:
+            rv.get_by_role("button", name=re.compile("^Send my comments")).click()
+        back_path = Path(tempfile.mkdtemp(prefix="comments-")) / dl2.value.suggested_filename
+        dl2.value.save_as(back_path)
+        back = json.loads(back_path.read_text())
+        check("their comments come back as one small file", dl2.value.suggested_filename == "ben-reviewer.comments.json" and back["kind"] == "props-studio/comments" and back["author"] == "Ben Reviewer" and [i["comment"]["text"] for i in back["items"]] == ["Who signs off above 5000?"] and back["items"][0]["step"] == "check", back)
+        check("the reviewer's page had no errors", not rv_errors, rv_errors)
+        rv.close()
+
+        studio.menu("More", "^Import comments")
+        studio.dialog().locator('input[type="file"]').set_input_files(str(back_path))
+        studio.pg.wait_for_timeout(500)
+        check("importing them says who sent how many", "Ben Reviewer" in studio.dialog().inner_text() and "1 comment" in studio.dialog().inner_text(), studio.dialog().inner_text()[:200])
+        studio.dialog().get_by_role("button", name=re.compile("^Add 1 comment")).click()
+        studio.pg.wait_for_timeout(600)
+        cs = studio.step(studio.doc(), "check").get("comments", [])
+        check("and the comment lands on the same step", [c["text"] for c in cs] == ["Who signs off above 5000?"] and cs[0].get("author") == "Ben Reviewer", cs)
+        studio.menu("More", "^Import comments")
+        studio.dialog().locator('input[type="file"]').set_input_files(str(back_path))
+        studio.pg.wait_for_timeout(500)
+        check("the same file imported again is recognised", "Already imported" in studio.dialog().inner_text() and studio.dialog().get_by_role("button", name=re.compile("^Add")).is_disabled(), studio.dialog().inner_text()[:240])
+        studio.key("Escape")
+        check("no console errors in the one-file page", not studio.errors, studio.errors)
+    finally:
+        studio.close()
+        srv2.shutdown()
+
 
 def main():
     wanted = sys.argv[1:] or list(SECTIONS)

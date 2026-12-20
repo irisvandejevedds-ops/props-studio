@@ -176,3 +176,19 @@ test('the history file sits beside its process and is its own kind of file', () 
   assert.equal(isHistoryPath('ops/invoice.raci.json'), false)
   assert.equal(isRelevantPath('invoice.raci-history.json'), true)
 })
+
+test('the keys given to blocks and lines are not content: a process is still published after they are added', async () => {
+  const { withRefs } = await import('../../src/refs')
+  const plain = structuredClone(sample) as ProcessFile
+  const keyed = withRefs(plain)
+  assert.notEqual(keyed, plain, 'the sample has no keys yet')
+  assert.ok(keyed.nodes.every((n) => typeof n.metadata?.ref === 'string'))
+  assert.equal(sameProcess(plain, keyed), true)
+  const d = diffProcess(plain, keyed)
+  assert.equal(d.same, true)
+  assert.equal(d.counts.changed, 0)
+  const h = publish(blankHistory(plain.id), plain, { at: '2026-12-20T10:00:00Z', note: '' }).history
+  assert.equal(statusOf(h, keyed).state, 'published')
+  // a real edit still counts, keys or not
+  assert.equal(statusOf(h, updateStep(keyed, keyed.nodes[0].id, (s) => ({ ...s, label: 'Renamed' }))).state, 'draft')
+})

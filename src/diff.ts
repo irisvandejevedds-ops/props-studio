@@ -1,5 +1,6 @@
 // What changed between two versions of a process. Pure: it reads two files and returns a description.
 // Steps, links, lanes and roles are matched by id. A step that only moved is "moved", not "changed".
+import { withoutKey } from './refs'
 import { LETTERS, type Letter, type Lane, type Link, type ProcessFile, type Role, type Step } from './types'
 
 export type ChangeKind = 'added' | 'removed' | 'changed'
@@ -109,7 +110,7 @@ function itemChanges(a: Step, b: Step, roleName: (id: string) => string): ItemCh
 }
 
 /** What is left of a step once the fields above are set aside: extra fields and metadata. */
-const rest = (s: Step) => Object.fromEntries(Object.entries(s).filter(([k]) => !NOT_REST.has(k)))
+const rest = (s: Step) => Object.fromEntries(Object.entries(withoutKey(s)).filter(([k]) => !NOT_REST.has(k)))
 
 /** Compares `base` (the earlier version) with `current`. With no base, everything counts as added. */
 export function diffProcess(base: ProcessFile | undefined, current: ProcessFile): ProcessDiff {

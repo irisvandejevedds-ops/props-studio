@@ -4,6 +4,7 @@ import { readdirSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+// fileURLToPath, not .pathname: on Windows (and in any folder with a space in its name) .pathname gives "/C:/My%20Folder/..."
 const dir = new URL('./unit/', import.meta.url)
 const entries = readdirSync(dir).filter((f) => f.endsWith('.test.ts')).map((f) => fileURLToPath(new URL(f, dir)))
 const out = fileURLToPath(new URL('../.unit-build/', import.meta.url))

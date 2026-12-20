@@ -162,8 +162,9 @@ function Lanes({ file, onEdit }: { file: ProcessFile; onEdit: Edit }) {
         <button className="btn primary" type="submit" disabled={!name.trim()}><Icon name="plus" size={15} /> Add lane</button>
       </form>
       <h4>Rebuild the lanes</h4>
+      {!!file.nodes.length && regroup(file, 'role') === file && <p className="hint">No step or record has anyone Responsible yet, so there is nothing to build lanes from. Add lanes by name above, or fill in who is responsible.</p>}
       <div className="row-actions">
-        <button className="btn small" disabled={!file.nodes.length} onClick={() => onEdit((f) => regroup(f, 'role'))} title="One lane for each role, with every step in the lane of the role that does it">One lane per role</button>
+        <button className="btn small" disabled={regroup(file, 'role') === file} onClick={() => onEdit((f) => regroup(f, 'role'))} title="One lane for each role, with every step in the lane of the role that does it">One lane per role</button>
         <button className="btn small" disabled={!hasDepartments} onClick={() => onEdit((f) => regroup(f, 'department'))} title={hasDepartments ? 'One lane per department' : 'Give roles a department first'}>One lane per department</button>
         <button className="btn small" disabled={!file.nodes.length} onClick={() => onEdit(tidy)} title="Lay every step out again in neat columns">Tidy the layout</button>
       </div>

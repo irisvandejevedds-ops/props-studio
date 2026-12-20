@@ -2,11 +2,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   EXPORT_FORMATS, IMPORT_FORMATS, VSDX_MIME, exportText, fromVsdx, importText, isOldVisioName, isVisioName, mergeCsv, toVsdx,
-  type ExportFormat, type ExportOptions, type ImportFormat, type ImportResult,
+  toVsdxSet, type ExportFormat, type ExportOptions, type ImportFormat, type ImportResult,
 } from '../codecs'
 import type { ExportNote } from '../changelog'
 import { svgToPng } from '../codecs/image'
+import { signingRoles, type Signer } from '../codecs/report'
 import { toSvg } from '../codecs/svg'
+import { isReviewText } from '../comments'
 import { serialize, slug, type ProcessFile } from '../model'
 import { parseRepo, savedConnections, type GitHubConfig, type SavedConnection } from '../storage/github'
 import { describeError } from '../storage/types'
@@ -26,6 +28,8 @@ export function ImportDialog(props: {
   text?: string
   onNew(file: ProcessFile, hint: string): Promise<boolean>
   onMerge(next: ProcessFile): void
+  /** the text is a comments file from a reviewer, not a process */
+  onReview(text: string): void
   onClose(): void
 }) {
   const kit = useKit()
@@ -40,6 +44,7 @@ export function ImportDialog(props: {
 
   const preview = useMemo<Preview | null>(() => {
     if (!text.trim()) return null
+    if (isReviewText(text)) return { ok: false, error: 'This is a comments file from a reviewer, not a process. Close this and use Import comments in the ⋯ menu.' }
     try {
       const result = importText(text, { name, format: format === 'auto' ? undefined : format })
       if (mode === 'merge' && props.open) {
@@ -72,7 +77,9 @@ export function ImportDialog(props: {
       return
     }
     if (f.size > 5_000_000) return kit.toast('That file is too big to be a process (over 5 MB).', 'error')
-    setText(await f.text())
+    const body = await f.text()
+    if (isReviewText(body)) return props.onReview(body)
+    setText(body)
     setNotes([])
     setName(f.name)
     setFormat('auto')
@@ -167,29 +174,77 @@ export function ImportDialog(props: {
 
 const DELIMS = [[',', 'Comma'], [';', 'Semicolon'], ['\t', 'Tab']] as const
 
-export function ExportDialog(props: { file: ProcessFile; path?: string; /** notes from the change log, which a Visio drawing can carry as comments */ notes?: { notes: ExportNote[]; dropped: number }; onClose(): void }) {
+export function ExportDialog(props: { file: ProcessFile; path?: string; /** notes from the change log, which a Visio drawing can carry as comments */ notes?: { notes: ExportNote[]; dropped: number }; /** every process in the workspace, for exports that can cover them all */ all?: ProcessFile[]; /** a copy for signing was sent to print */ onSigned?(): void; onClose(): void }) {
   const { file } = props
   const kit = useKit()
   const [format, setFormat] = useState<ExportFormat>('json')
-  const [opts, setOpts] = useState<Required<ExportOptions>>({
+  const [scope, setScope] = useState<'this' | 'all'>('this')
+  const [opts, setOpts] = useState<Required<Omit<ExportOptions, 'files' | 'resolved'>>>({
     markdown: { extras: true },
     csv: { delimiter: ',', roleIds: false, allSteps: false, lane: true, details: true },
     board: { group: 'lane', milestones: false, people: true, dependsOn: true, status: true, details: true, stepId: false, delimiter: ',' },
     svg: { theme: 'light', title: true },
-    report: { byRole: true, details: true },
+    report: { byRole: true, details: true, signoff: false, signers: 'accountable' },
   })
+  const [resolved, setResolved] = useState(true)
+  const many = (props.all?.length ?? 0) > 1
+  const files = scope === 'all' && props.all ? props.all : [file]
   const [scale, setScale] = useState(2)
   const [withNotes, setWithNotes] = useState(true)
+
+  // the processes a step of this one stands for, and the ones those stand for: they can go in one drawing, a page each
+  const linked = useMemo(() => {
+    const byId = new Map((props.all ?? []).map((p) => [p.id, p]))
+    const out = [file]
+    for (let i = 0; i < out.length; i++) {
+      for (const n of out[i]!.nodes) {
+        const next = n.subprocess?.process ? byId.get(n.subprocess.process) : undefined
+        if (next && !out.some((p) => p.id === next.id)) out.push(next)
+      }
+    }
+    return out
+  }, [file, props.all])
+  const [pages, setPages] = useState<'this' | 'linked'>('linked')
+  const drawn = pages === 'linked' ? linked : [file]
+
+  // who signs: a preset, or a list typed here and remembered on this device
+  const listKey = `raci.signers.${file.id}`
+  const fromDrawing = useMemo(() => {
+    const control = file.metadata?.documentControl as { drawing?: { signatories?: { title?: string; name?: string }[] } } | undefined
+    const seen = new Set<string>()
+    return (control?.drawing?.signatories ?? [])
+      .map((p) => ({ title: p.title ?? '', name: p.name ?? '' }))
+      .filter((p) => !seen.has(`${p.title}|${p.name}`) && !!seen.add(`${p.title}|${p.name}`))
+  }, [file])
+  const [people, setPeople] = useState<Signer[] | undefined>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(listKey) ?? 'null') as Signer[] | null
+      return Array.isArray(saved) ? saved : undefined
+    } catch {
+      return undefined
+    }
+  })
+  const choose = (next: Signer[] | undefined) => {
+    setPeople(next)
+    try {
+      if (next) localStorage.setItem(listKey, JSON.stringify(next))
+      else localStorage.removeItem(listKey)
+    } catch {
+      // nowhere to remember it: the list still applies to this export
+    }
+  }
+  const setPerson = (i: number, patch: Partial<Signer>) => choose(people!.map((p, k) => (k === i ? { ...p, ...patch } : p)))
   const info = EXPORT_FORMATS.find((f) => f.id === format)!
   const base = (props.path?.split('/').pop() ?? '').replace(/\.raci\.json$/i, '') || slug(file.name ?? file.id, 'process')
-  const fileName = format === 'json' ? `${base}.raci.json` : format === 'csv' ? `${base}-raci.csv` : format === 'board' ? `${base}-board.csv` : format === 'report' ? `${base}-report.html` : `${base}${info.ext}`
-  const patch = <K extends keyof ExportOptions>(k: K, v: Partial<NonNullable<ExportOptions[K]>>) => setOpts((o) => ({ ...o, [k]: { ...o[k], ...v } }))
+  const fileName = format === 'json' ? `${base}.raci.json` : format === 'csv' ? `${base}-raci.csv` : format === 'board' ? `${scope === 'all' && many ? 'all-processes' : base}-board.csv` : format === 'comments' ? `${scope === 'all' && many ? 'all-processes' : base}-comments.csv` : format === 'pdf' ? `${base}-signoff.html` : format === 'report' ? (opts.report.signoff ? `${base}-signoff.html` : `${base}-report.html`) : `${base}${info.ext}`
+  const patch = <K extends 'markdown' | 'csv' | 'board' | 'svg' | 'report'>(k: K, v: Partial<NonNullable<ExportOptions[K]>>) => setOpts((o) => ({ ...o, [k]: { ...o[k], ...v } }))
 
   const out = useMemo(() => {
     try {
       if (format === 'vsdx') {
         // the preview is the same diagram as a picture, in the light colours the drawing is made in
-        const made = toVsdx(file, withNotes && props.notes?.notes.length ? { notes: props.notes.notes, now: new Date().toISOString() } : {})
+        const notes = withNotes && props.notes?.notes.length ? { notes: props.notes.notes, now: new Date().toISOString() } : {}
+        const made = toVsdxSet(drawn, notes)
         const s = toSvg(file, { theme: 'light', title: false })
         return { text: s.text, bytes: made.bytes, warnings: made.warnings, width: s.width, height: s.height }
       }
@@ -197,11 +252,12 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
         const s = toSvg(file, opts.svg)
         return { text: s.text, bytes: undefined, warnings: [] as string[], width: s.width, height: s.height }
       }
-      return { ...exportText(file, format, format === 'report' ? { ...opts, report: { ...opts.report, date: today() } } : opts), bytes: undefined, width: 0, height: 0 }
+      return { ...exportText(file, format, { ...opts, files, resolved, ...(format === 'report' || format === 'pdf' ? { report: { ...opts.report, date: today(), ...(people ? { people } : {}) } } : {}) }), bytes: undefined, width: 0, height: 0 }
     } catch (e) {
       return { text: '', bytes: undefined, warnings: [(e as Error).message], width: 0, height: 0 }
     }
-  }, [file, format, opts, withNotes, props.notes])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file, format, opts, files, resolved, people, pages, linked, withNotes, props.notes])
   const image = format === 'svg' || format === 'png' || format === 'vsdx'
   const isText = format !== 'png' && format !== 'vsdx'
   // inside another page (a preview, an embed) the browser often refuses downloads, so Copy matters more
@@ -224,7 +280,8 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
   }
   const copy = async () => kit.toast((await copyText(out.text)) ? 'Copied' : 'Copy was blocked. Download the file instead.', 'info')
   const print = async () => {
-    if (!(await printHtml(out.text))) kit.toast('The browser would not print from here. Download the report and print it from there.', 'error')
+    if (!(await printHtml(out.text))) return void kit.toast('The browser would not print from here. Download the report and print it from there.', 'error')
+    if (format === 'pdf' || opts.report.signoff) props.onSigned?.()
   }
 
   return (
@@ -237,8 +294,8 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
         <>
           <button className="btn" onClick={props.onClose}>Close</button>
           {isText && (!image || embedded) && <button className="btn" onClick={() => void copy()}><Icon name="copy" size={15} /> Copy</button>}
-          {format === 'report' && !embedded && <button className="btn" onClick={() => void print()}><Icon name="print" size={15} /> Print or save as PDF</button>}
-          <button className="btn primary" onClick={() => void save()}><Icon name="download" size={15} /> Download {fileName}</button>
+          {(format === 'report' || format === 'pdf') && !embedded && <button className={format === 'pdf' ? 'btn primary' : 'btn'} onClick={() => void print()}><Icon name="print" size={15} /> {format === 'pdf' ? 'Save as PDF' : opts.report.signoff ? 'Save as PDF to sign' : 'Print or save as PDF'}</button>}
+          <button className={format === 'pdf' && !embedded ? 'btn' : 'btn primary'} onClick={() => void save()}><Icon name="download" size={15} /> Download {fileName}</button>
         </>
       }
     >
@@ -257,10 +314,30 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
         <div className="export-side">
           <p className="hint"><b>Leaves out:</b> {info.loses}</p>
           <div className="options">
-            {format === 'report' && (
+            {(format === 'report' || format === 'pdf') && (
               <>
+                {format === 'pdf' && <p className="hint">In the print window that opens, choose <b>Save as PDF</b> as the printer. The last page has a signature line for each stakeholder, ready for an e-signing tool.</p>}
                 <Switch checked={opts.report.byRole !== false} onChange={(byRole) => patch('report', { byRole })} label="List each role's steps" help="A short card per role: what it is responsible for, accountable for, and so on." />
                 <Switch checked={opts.report.details !== false} onChange={(details) => patch('report', { details })} label="A table of every step" help="With its lane, description, time limit and notes." />
+                {format === 'report' && <Switch checked={!!opts.report.signoff} onChange={(signoff) => patch('report', { signoff })} label="Approval page for signatures" help="A last page with a signature line for each stakeholder and a version fingerprint. Choose Save as PDF in the print window, then send the PDF for e-signing." />}
+                {(format === 'pdf' || opts.report.signoff) && (
+                  <>
+                    <Row label="Who signs"><Seg label="Who signs" value={people ? 'list' : (opts.report.signers ?? 'accountable')} onChange={(v) => (v === 'list' ? choose(fromDrawing.length ? fromDrawing : signingRoles(file, opts.report.signers ?? 'accountable')) : (choose(undefined), patch('report', { signers: v as 'accountable' | 'all' })))} options={[['accountable', 'Accountable roles'], ['all', 'Every role'], ['list', 'My own list']]} /></Row>
+                    {people && (
+                      <div className="signers">
+                        {people.map((p, i) => (
+                          <div className="signer-row" key={i}>
+                            <input aria-label={`Role of signer ${i + 1}`} placeholder="Role" value={p.title} onChange={(e) => setPerson(i, { title: e.target.value })} />
+                            <input aria-label={`Name of signer ${i + 1}`} placeholder="Name (may be left blank)" value={p.name} onChange={(e) => setPerson(i, { name: e.target.value })} />
+                            <button type="button" className="icon-btn danger" title="Remove" aria-label={`Remove signer ${i + 1}`} onClick={() => choose(people.filter((_, k) => k !== i))}><Icon name="trash" size={14} /></button>
+                          </div>
+                        ))}
+                        <button type="button" className="btn small" onClick={() => choose([...people, { title: '', name: '' }])}><Icon name="plus" size={14} /> Add a signer</button>
+                        {fromDrawing.length > 0 && <button type="button" className="link" onClick={() => choose(fromDrawing)}>Start again from the original sign-off block</button>}
+                      </div>
+                    )}
+                  </>
+                )}
               </>
             )}
             {format === 'vsdx' && props.notes && (props.notes.notes.length > 0 || props.notes.dropped > 0) && (
@@ -271,6 +348,7 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
                 help={`Each note goes on the step, link or lane it is about, marked with its version. Visio shows them under Review.${props.notes.dropped ? ` ${plural(props.notes.dropped, 'note')} on changes that are no longer in the log ${props.notes.dropped === 1 ? 'is' : 'are'} left out.` : ''}`}
               />
             )}
+            {format === 'vsdx' && linked.length > 1 && <Row label="Pages"><Seg label="Pages" value={pages} onChange={(v) => setPages(v as 'this' | 'linked')} options={[['linked', `With the ${linked.length - 1} it opens`], ['this', 'This process only']]} /></Row>}
             {format === 'markdown' && <Switch checked={!!opts.markdown.extras} onChange={(extras) => patch('markdown', { extras })} label="Keep the layout and extra fields in a hidden comment" help="So the note can be opened here again without losing anything." />}
             {format === 'csv' && (
               <>
@@ -281,6 +359,8 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
                 <Switch checked={!!opts.csv.details} onChange={(details) => patch('csv', { details })} label="Description, time limit and notes columns" />
               </>
             )}
+            {(format === 'board' || format === 'comments') && many && <Row label="Covers"><Seg label="Covers" value={scope} onChange={(v) => setScope(v as 'this' | 'all')} options={[['this', 'This process'], ['all', `All ${props.all!.length} processes`]]} /></Row>}
+            {format === 'comments' && <Switch checked={resolved} onChange={setResolved} label="Include resolved comments" />}
             {format === 'board' && (
               <>
                 <Row label="Group by"><Seg label="Group by" value={opts.board.group ?? 'lane'} onChange={(group) => patch('board', { group })} options={[['lane', 'Lane'], ['process', 'Process'], ['none', 'Nothing']]} /></Row>
@@ -305,7 +385,7 @@ export function ExportDialog(props: { file: ProcessFile; path?: string; /** note
           <div className="export-preview" aria-label="Preview">
             {image
               ? <img alt="Preview of the diagram" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(out.text)}`} />
-              : format === 'report'
+              : format === 'report' || format === 'pdf'
                 ? <iframe title="Preview of the report" sandbox="" srcDoc={out.text} />
                 : <pre>{out.text.length > 40000 ? `${out.text.slice(0, 40000)}\n… (the file is longer than this preview)` : out.text}</pre>}
           </div>

@@ -16,6 +16,16 @@ export interface BoardOptions {
   delimiter?: string
 }
 
+/** One board for several processes: every step of every process, grouped by process. */
+export function toBoardCsvAll(files: ProcessFile[], opts: BoardOptions = {}): ExportResult {
+  const parts = files.map((f) => toBoardCsv(f, { ...opts, group: 'process' }))
+  const [first, ...rest] = parts
+  if (!first) return { text: '', warnings: ['There are no processes to export.'] }
+  const body = rest.map((p) => p.text.replace(/^\uFEFF/, '').split(/\r?\n/).slice(1).join('\r\n')).filter((t) => t.trim())
+  const text = [first.text.replace(/\s+$/, ''), ...body].join('\r\n') + '\r\n'
+  return { text, warnings: [...new Set(parts.flatMap((p) => p.warnings))] }
+}
+
 export function toBoardCsv(file: ProcessFile, opts: BoardOptions = {}): ExportResult {
   const { group = 'lane', people = true, dependsOn = true, status = true, details = true } = opts
   const steps = flowOrder(file).filter((s) => needsRaci(s) || !!s.raci || opts.milestones)

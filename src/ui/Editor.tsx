@@ -1,12 +1,16 @@
 // Details of the selected step or link.
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { STEP_TYPES, addLink, changeLane, changeLanes, deleteLink, lettersFor, reverseLink, setLetterOn, setStepType, toggleLetter, updateLink, updateStep, type Link, type ProcessFile, type Step } from '../model'
+import { STEP_TYPES, addLink, changeLane, changeLanes, deleteLink, lettersFor, reverseLink, setVia, setLetterOn, setStepType, toggleLetter, ungroup, updateLink, updateStep, type Link, type ProcessFile, type Step } from '../model'
+import { isOwnMetadata } from '../types'
 import type { Issue } from '../validate'
 import type { Selection } from './Canvas'
+import { CommentThread } from './Comments'
 import { Icon } from './icons'
 import { LETTER_NAMES, LETTER_ORDER } from './Matrix'
 import { plural } from './kit'
 import { AccessEditor, FilesEditor, HandoffsEditor, SubprocessEditor, type CatalogApi } from './StepLinks'
+import { FieldGuide } from './StepFacts'
+import { StylePicker } from './Style'
 
 interface Common {
   file: ProcessFile
@@ -16,6 +20,7 @@ interface Common {
 
 const TYPE_LABEL: Record<string, string> = { task: 'Task', decision: 'Decision', start: 'Start', end: 'End', document: 'Document', process: 'Process' }
 const stepName = (file: ProcessFile, id: string) => file.nodes.find((n) => n.id === id)?.label || id
+const laneIn = (file: ProcessFile, id: string) => file.lanes?.find((l) => l.id === file.nodes.find((n) => n.id === id)?.lane)?.name
 
 interface Focus {
   /** "step:id" or "link:id" when the cursor should go to that item's name field */
@@ -33,6 +38,7 @@ export function Editor(props: Common & Focus & {
   onAddAfter(id: string): void
   onSetup(): void
   cat: CatalogApi
+  onSelectMembers(id: string): void
 }) {
   const { file, selection } = props
   if (selection?.kind === 'step') {
@@ -66,12 +72,15 @@ export function GroupEditor(props: {
   onPick(id: string): void
   onDelete(): void
   onClear(): void
+  onGroupThem(): void
 }) {
   const { file } = props
   const steps = props.ids.map((id) => file.nodes.find((n) => n.id === id)).filter((s): s is Step => !!s)
   const laneName = (s: Step) => file.lanes?.find((l) => l.id === s.lane)?.name
   const eligible = steps.filter((s) => s.type !== 'start' && s.type !== 'end')
   const shared = steps.every((s) => s.lane === steps[0]?.lane) ? steps[0]?.lane ?? '' : '__mixed'
+  // Undo can remove all of them for one render, before the selection is cleared
+  if (!steps.length) return null
   return (
     <div className="editor group" aria-label="Selected steps">
       <div className="editor-head">
@@ -80,6 +89,10 @@ export function GroupEditor(props: {
         <button className="btn small" onClick={props.onClear}>Deselect</button>
         <button className="icon-btn danger" title={`Delete these ${steps.length} steps (Delete)`} aria-label={`Delete ${steps.length} steps`} onClick={props.onDelete}><Icon name="trash" /></button>
       </div>
+      <div className="row-actions">
+        <button className="btn small" title="Draw a frame round them (Ctrl+G)" onClick={props.onGroupThem}>Group them</button>
+      </div>
+      <StylePicker file={file} steps={steps} onEdit={props.onEdit} />
       <ul className="group-list" aria-label="Selected steps">
         {steps.map((s) => (
           <li key={s.id}>
@@ -139,6 +152,7 @@ function StepEditor(props: Common & Focus & {
   onAddAfter(id: string): void
   onSetup(): void
   cat: CatalogApi
+  onSelectMembers(id: string): void
 }) {
   const { file, step } = props
   const name = useRef<HTMLInputElement>(null)
@@ -154,12 +168,13 @@ function StepEditor(props: Common & Focus & {
   const change = (f: (s: Step) => Step, key?: string) => props.onEdit((file) => updateStep(file, step.id, f), key && `${step.id}:${key}`)
   const text = (key: 'description' | 'sla' | 'notes', value: string) => change((s) => ({ ...s, [key]: value || undefined }), key)
   const mine = props.issues.filter((i) => i.step === step.id)
+  const laneOf = (id: string) => laneIn(file, id)
   const outgoing = file.edges.filter((e) => e.source === step.id)
   const incoming = file.edges.filter((e) => e.target === step.id)
   const linked = new Set(outgoing.map((e) => e.target))
   const targets = file.nodes.filter((n) => n.id !== step.id && !linked.has(n.id))
   const types = STEP_TYPES.includes(step.type as never) ? [...STEP_TYPES] : [...STEP_TYPES, step.type]
-  const showRaci = step.type !== 'start' && step.type !== 'end'
+  const showRaci = step.type !== 'start' && step.type !== 'end' && step.metadata?.kind !== 'group'
 
   return (
     <div className="editor" aria-label="Step details">
@@ -191,12 +206,12 @@ function StepEditor(props: Common & Focus & {
       )}
 
       <div className="row2">
-        <label className="field">
+        {step.metadata?.kind !== 'group' && <label className="field">
           <span>Type</span>
           <select id="f-type" value={step.type} onChange={(e) => props.onEdit((f) => setStepType(f, step.id, e.target.value))}>
             {types.map((t) => <option key={t} value={t}>{TYPE_LABEL[t] ?? t}</option>)}
           </select>
-        </label>
+        </label>}
         {!!file.lanes?.length && (
           <label className="field">
             <span>Lane</span>
@@ -207,6 +222,27 @@ function StepEditor(props: Common & Focus & {
           </label>
         )}
       </div>
+
+      <StylePicker file={file} steps={[step]} onEdit={props.onEdit} />
+
+      {step.metadata?.kind === 'group' ? (
+        <div className="row-actions">
+          <button className="btn small" onClick={() => props.onSelectMembers(step.id)}>Select its {plural(file.nodes.filter((n) => n.metadata?.group === step.id).length, 'step')}</button>
+          <button className="btn small" onClick={() => props.onEdit((f) => ungroup(f, step.id))}>Ungroup</button>
+        </div>
+      ) : file.nodes.some((n) => n.metadata?.kind === 'group') && (
+        <label className="field">
+          <span>Group</span>
+          <select id="f-group" value={(step.metadata?.group as string | undefined) ?? ''} onChange={(e) => change((s) => {
+            const { group: _old, ...rest } = s.metadata ?? {}
+            const metadata = e.target.value ? { ...rest, group: e.target.value } : rest
+            return { ...s, metadata: Object.keys(metadata).length ? metadata : undefined }
+          }, 'group')}>
+            <option value="">None</option>
+            {file.nodes.filter((n) => n.metadata?.kind === 'group').map((g) => <option key={g.id} value={g.id}>{g.label || g.id}</option>)}
+          </select>
+        </label>
+      )}
 
       {showRaci && (
         <fieldset>
@@ -237,7 +273,7 @@ function StepEditor(props: Common & Focus & {
       )}
 
       {step.type === 'document' && <AccessEditor file={file} step={step} change={change} />}
-      {step.type === 'process' && <SubprocessEditor file={file} step={step} api={props.cat} change={change} />}
+      {step.type !== 'start' && step.type !== 'end' && step.type !== 'document' && step.metadata?.kind !== 'group' && <SubprocessEditor file={file} step={step} api={props.cat} change={change} />}
 
       <label className="field">
         <span>Description</span>
@@ -253,17 +289,16 @@ function StepEditor(props: Common & Focus & {
         <span>Notes</span>
         <textarea id="f-notes" rows={2} value={step.notes ?? ''} onChange={(e) => text('notes', e.target.value)} />
       </label>
-
       <FilesEditor step={step} change={change} />
       <HandoffsEditor file={file} step={step} api={props.cat} change={change} />
 
       <fieldset>
-        <legend>Links</legend>
+        <legend>Connects to</legend>
         {outgoing.length + incoming.length === 0 && <p className="hint">No links yet. Connect this step to another one.</p>}
         {outgoing.map((e) => (
           <div className="link-row" key={e.id}>
             <button className="link-target" onClick={() => props.onSelect({ kind: 'step', id: e.target })} title="Go to this step">
-              <Icon name="chevronRight" size={14} /> {stepName(file, e.target)}
+              <Icon name="chevronRight" size={14} /> {stepName(file, e.target)}{laneOf(e.target) && <span className="muted"> · {laneOf(e.target)}</span>}
             </button>
             <input
               aria-label={`Label for the link to ${stepName(file, e.target)}`}
@@ -279,7 +314,7 @@ function StepEditor(props: Common & Focus & {
         {incoming.map((e) => (
           <div className="link-row incoming" key={e.id}>
             <button className="link-target" onClick={() => props.onSelect({ kind: 'step', id: e.source })} title="Go to this step">
-              <Icon name="chevronRight" size={14} /> from {stepName(file, e.source)}
+              <Icon name="chevronRight" size={14} /> from {stepName(file, e.source)}{laneOf(e.source) && <span className="muted"> · {laneOf(e.source)}</span>}
             </button>
             <span className="muted">{e.label}</span>
             <span />
@@ -301,10 +336,13 @@ function StepEditor(props: Common & Focus & {
         </div>
       </fieldset>
 
+      <CommentThread file={file} target={{ kind: 'step', id: step.id }} list={step.comments ?? []} onEdit={props.onEdit} />
+
       <Fields
         value={step.metadata}
         onChange={(next) => change((s) => ({ ...s, metadata: next }), 'metadata')}
       />
+      <div className="step-facts"><FieldGuide keys={Object.keys(step.metadata ?? {}).filter((k) => !isOwnMetadata(k))} /></div>
     </div>
   )
 }
@@ -356,14 +394,22 @@ function LinkEditor(props: Common & Focus & { link: Link; onDelete(sel: NonNulla
       </datalist>
       <div className="row-actions">
         <button className="btn small" onClick={() => props.onEdit((f) => reverseLink(f, link.id))}><Icon name="swap" size={14} /> Reverse direction</button>
+        {!!link.metadata?.via && <button className="btn small" onClick={() => props.onEdit((f) => setVia(f, link.id, undefined))}>Trace automatically</button>}
       </div>
+      <CommentThread file={file} target={{ kind: 'link', id: link.id }} list={link.comments ?? []} onEdit={props.onEdit} />
     </div>
   )
 }
 
 /** Extra fields that other tools can read. The file keeps them as they are. */
 function Fields({ value, onChange }: { value?: Record<string, unknown>; onChange(next: Record<string, unknown> | undefined): void }) {
-  const entries = Object.entries(value ?? {})
+  // what the app keeps here for itself (the block's key, its frame, its look) is not listed, and is not lost when the others change
+  const entries = Object.entries(value ?? {}).filter(([k]) => !isOwnMetadata(k))
+  const own = Object.fromEntries(Object.entries(value ?? {}).filter(([k]) => isOwnMetadata(k)))
+  const put = (shown: Record<string, unknown>) => {
+    const all = { ...own, ...shown }
+    onChange(Object.keys(all).length ? all : undefined)
+  }
   const [key, setKey] = useState('')
   const [text, setText] = useState('')
   const clash = !!key && key in (value ?? {})
@@ -378,7 +424,7 @@ function Fields({ value, onChange }: { value?: Record<string, unknown>; onChange
   }
   const add = () => {
     if (!key.trim() || clash) return
-    onChange({ ...value, [key.trim()]: text })
+    put({ ...Object.fromEntries(entries), [key.trim()]: text })
     setKey('')
     setText('')
   }
@@ -390,11 +436,10 @@ function Fields({ value, onChange }: { value?: Record<string, unknown>; onChange
       {entries.map(([k, v]) => (
         <div className="field-row" key={k}>
           <code>{k}</code>
-          <input aria-label={`Value of ${k}`} value={shown(v)} onChange={(e) => onChange({ ...value, [k]: coerce(v, e.target.value) })} />
+          <input aria-label={`Value of ${k}`} value={shown(v)} onChange={(e) => put({ ...Object.fromEntries(entries), [k]: coerce(v, e.target.value) })} />
           <button className="icon-btn small danger" aria-label={`Remove ${k}`} onClick={() => {
-            const rest = { ...value }
-            delete rest[k]
-            onChange(Object.keys(rest).length ? rest : undefined)
+            const rest = Object.fromEntries(entries.filter(([name]) => name !== k))
+            put(rest)
           }}><Icon name="close" size={14} /></button>
         </div>
       ))}

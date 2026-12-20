@@ -1,3 +1,4 @@
+import { shownLegend } from '../legend'
 // Visio drawings (.vsdx). A .vsdx is a zip of XML parts. Reading takes the steps, connectors and swimlanes of a
 // flowchart, what is in each shape's Shape Data and its hyperlinks. Writing makes a drawing that can be opened and edited
 // in Visio, with the change-log notes as comments on the shapes they are about.
@@ -7,7 +8,7 @@ import { platformLabel, platformOf, titleFromAddress } from '../attachments'
 import type { ExportNote } from '../changelog'
 import { NODE_H, NODE_W, layout, sides } from '../layout'
 import { ID_PATTERN, slug, tidy, uniqueId } from '../model'
-import type { Access, Attachment, Lane, Letter, Point, ProcessFile, ProcessRef, Raci, Role, Step } from '../types'
+import { lookOf, type Access, type Attachment, type Lane, type LegendItem, type Letter, type Link, type Point, type ProcessFile, type ProcessRef, type Raci, type Role, type ShapeKind, type Step } from '../types'
 import type { ImportResult } from './csv'
 import { kid, kids, parseXml, type XNode } from './xml'
 
@@ -30,7 +31,7 @@ const cellsOf = (n: XNode) => {
   return out
 }
 
-interface VShape {
+export interface VShape {
   id: string
   /** the master's name, or the shape's own when it has none */
   name: string
@@ -49,7 +50,7 @@ interface VShape {
   links: { title: string; url: string }[]
   outline: { t: string; x: number; y: number }[]
 }
-interface VConnect { line: string; cell: string; to: string }
+export interface VConnect { line: string; cell: string; to: string }
 
 function readPage(xml: string, masters: Map<string, string>): { shapes: VShape[]; connects: VConnect[] } {
   const root = parseXml(xml).children[0]
@@ -118,10 +119,10 @@ function readPage(xml: string, masters: Map<string, string>): { shapes: VShape[]
   return { shapes, connects }
 }
 
-type Kind = 'lane' | 'line' | 'skip' | 'task' | 'decision' | 'start' | 'end' | 'terminator' | 'document' | 'process'
+export type Kind = 'lane' | 'line' | 'skip' | 'task' | 'decision' | 'start' | 'end' | 'terminator' | 'document' | 'process'
 
 /** What a shape is, from its master's name (Process, Decision, Swimlane...) and, failing that, its outline. */
-function classify(s: VShape): Kind {
+export function classify(s: VShape): Kind {
   const n = s.name.toLowerCase()
   if ('BeginX' in s.cells || 'EndX' in s.cells || /connector/.test(n)) return 'line'
   if (/swim\s*lane|^lane\b|function band/.test(n) && !/list|separator/.test(n)) return 'lane'
@@ -163,7 +164,136 @@ const ACCESS_LABELS: [RegExp, keyof Access][] = [
 /** Rows this app writes for a reader of the drawing; they say nothing that the shape does not already say, so they are not read back */
 const DERIVED_LABELS = /^(kept in|hands off to|change notes)$/i
 
-function build(shapes: VShape[], connects: VConnect[], title: string): ImportResult {
+// ---- lines ----
+
+/** The points a connector runs through, in page inches. Its geometry is measured from the begin point. */
+export function linePath(l: VShape): [number, number][] {
+  const bx = num(l.cells.BeginX, NaN)
+  const by = num(l.cells.BeginY, NaN)
+  const ex = num(l.cells.EndX, NaN)
+  const ey = num(l.cells.EndY, NaN)
+  if (![bx, by, ex, ey].every(Number.isFinite)) return []
+  const mid = l.outline.slice(1, -1).filter((r) => Number.isFinite(r.x) && Number.isFinite(r.y)).map((r) => [bx + r.x, by + r.y] as [number, number])
+  return [[bx, by], ...mid, [ex, ey]].map((p) => [Math.round(p[0]! * 1000) / 1000, Math.round(p[1]! * 1000) / 1000] as [number, number])
+}
+
+const near = (p: [number, number], s: VShape) => Math.hypot(Math.max(s.x - p[0], 0, p[0] - s.x - s.w), Math.max(s.y - p[1], 0, p[1] - s.y - s.h))
+/** How far a point is from a polyline, and the nearest spot on it. */
+function onPath(p: [number, number], path: [number, number][]): number {
+  let best = Infinity
+  for (let i = 1; i < path.length; i++) {
+    const [ax, ay] = path[i - 1]!
+    const [bx, by] = path[i]!
+    const len = (bx - ax) ** 2 + (by - ay) ** 2
+    const t = len ? Math.max(0, Math.min(1, ((p[0] - ax) * (bx - ax) + (p[1] - ay) * (by - ay)) / len)) : 0
+    best = Math.min(best, Math.hypot(p[0] - ax - t * (bx - ax), p[1] - ay - t * (by - ay)))
+  }
+  return best
+}
+
+interface Joined { source: string; target: string; line: VShape; label: string; path: [number, number][]; mended: boolean }
+
+/**
+ * Every link the drawing shows. A connector glued at both ends is one link. An end that is not glued is taken to reach
+ * the step it touches, or else to run on into another line it touches (a line drawn in two pieces, or one joining the
+ * side of another), following that line to where it goes.
+ */
+function joinLoose(lines: VShape[], paths: Map<VShape, [number, number][]>, steps: VShape[], gluedTo: (l: VShape, end: 'begin' | 'end') => string | undefined, idOf: (s: VShape) => string | undefined): { links: Joined[]; loose: VShape[] } {
+  const TOUCH = 0.3
+  const MEET = 0.12
+  type End = 'begin' | 'end'
+  const point = (l: VShape, end: End) => (end === 'begin' ? paths.get(l)![0] : paths.get(l)![paths.get(l)!.length - 1])
+  const direct = (l: VShape, end: End): string | undefined => {
+    const g = gluedTo(l, end)
+    if (g) return g
+    const p = point(l, end)
+    if (!p) return undefined
+    const hit = steps.map((s) => ({ s, d: near(p, s) })).filter((x) => x.d <= TOUCH).sort((a, b) => a.d - b.d)[0]
+    return hit ? idOf(hit.s) : undefined
+  }
+  interface Reach { id: string; path: [number, number][]; label: string }
+  // where an unattached end leads: along the lines it touches, forwards from a loose head, backwards from a loose tail
+  const follow = (from: VShape, end: End, seen: Set<VShape>): Reach[] => {
+    const p = point(from, end)
+    if (!p) return []
+    const out: Reach[] = []
+    for (const l of lines) {
+      if (seen.has(l) || !paths.get(l)!.length || onPath(p, paths.get(l)!) > MEET) continue
+      seen.add(l)
+      const id = direct(l, end)
+      const path = paths.get(l)!
+      if (id) out.push({ id, path, label: l.text })
+      else out.push(...follow(l, end, seen).map((r) => ({ ...r, label: r.label || l.text })))
+    }
+    return out
+  }
+  const links: Joined[] = []
+  const loose: VShape[] = []
+  const used = new Set<VShape>()
+  for (const line of lines) {
+    const a = direct(line, 'begin')
+    const b = direct(line, 'end')
+    const path = paths.get(line)!
+    const glued = !!gluedTo(line, 'begin') && !!gluedTo(line, 'end')
+    if (a && b) {
+      if (a !== b) links.push({ source: a, target: b, line, label: line.text, path, mended: !glued })
+      else loose.push(line)
+      continue
+    }
+    const found: Joined[] = []
+    if (a && !b) for (const r of follow(line, 'end', new Set([line]))) if (r.id !== a) found.push({ source: a, target: r.id, line, label: line.text || r.label, path: [...path, ...r.path.slice(-1)], mended: true })
+    if (b && !a) for (const r of follow(line, 'begin', new Set([line]))) if (r.id !== b) found.push({ source: r.id, target: b, line, label: line.text || r.label, path: [...r.path.slice(0, 1), ...path], mended: true })
+    if (found.length) {
+      links.push(...found)
+      used.add(line)
+    } else loose.push(line)
+  }
+  return { links, loose }
+}
+
+// ---- the title and the key ----
+
+const colourOf = (s: VShape) => {
+  const c = (s.cells.FillForegnd ?? '').toLowerCase()
+  return /^#[0-9a-f]{6}$/.test(c) && c !== '#ffffff' && c !== '#000000' ? c : undefined
+}
+const shapeOfName = (name: string): ShapeKind =>
+  /subprocess/i.test(name) ? 'subprocess' : /decision|gateway/i.test(name) ? 'decision' : /database|data store/i.test(name) ? 'database' : /document/i.test(name) ? 'document' : /start|end|terminator/i.test(name) ? 'terminator' : 'task'
+/** What a key entry stands for: its words first (keys are often drawn with whatever shape was handy), then its shape. */
+const legendShape = (text: string, name: string): ShapeKind =>
+  /database|data store/i.test(text) ? 'database' : /^documents?$/i.test(text) ? 'document' : /gateway|decision/i.test(text) ? 'decision' : /^group$/i.test(text) ? 'group' : /^notes?$/i.test(text) ? 'note' : /input|output|start|end/i.test(text) ? 'terminator' : /sub-?process|external process|core process|same process/i.test(text) ? 'subprocess' : shapeOfName(name)
+
+export interface DrawingParts { title?: VShape; legend: LegendItem[]; legendShapes: VShape[] }
+
+/** The heading of a page and its key, whether this app drew them or a person did. */
+export function drawingParts(shapes: VShape[], connects: VConnect[], height: number): DrawingParts {
+  const glued = new Set(connects.map((c) => c.to))
+  const free = shapes.filter((s) => !glued.has(s.id) && classify(s) !== 'line')
+  const heading =
+    free.find((s) => /^title(\.\d+)?$/i.test(s.name)) ??
+    free
+      .filter((s) => !s.parent && s.text && /^(sheet|shape)?[\s.\d]*$/i.test(s.name) && !/:/.test(s.text) && s.text.length < 90 && s.y > height * 0.85)
+      .sort((a, b) => b.y - a.y || a.x - b.x)[0]
+  const marker = shapes.find((s) => /^(legend|key)$/i.test(s.text))
+  const mine = shapes.filter((s) => /^legend item/i.test(s.name))
+  // a drawn key is a group holding the word "Legend" and one shape for each entry
+  const entries = mine.length ? mine : marker?.parent ? shapes.filter((s) => s.parent === marker.parent && s !== marker && s.text && s.text !== '+') : []
+  if (marker?.parent && !mine.length) {
+    const row = marker.y + marker.h / 2
+    entries.push(...free.filter((s) => s.parent !== marker.parent && /^(group|notes?|database|documents?|gateway|sub-?process|core process|input ?\/ ?output)$/i.test(s.text) && s.x > marker.x && Math.abs(s.y + s.h / 2 - row) < 1))
+  }
+  entries.sort((a, b) => a.x - b.x || b.y - a.y)
+  const legend = entries.map((s) => {
+    const color = colourOf(s)
+    const shape = (s.data.Symbol as ShapeKind | undefined) ?? legendShape(s.text, s.name)
+    return { label: s.text, shape, ...(color && color !== '#e2e8f0' ? { color } : {}) }
+  })
+  const group = marker?.parent
+  const legendShapes = entries.length ? shapes.filter((s) => (group && !mine.length && s.parent === group) || entries.includes(s) || s === marker || /^legend/i.test(s.name)) : []
+  return { ...(heading ? { title: heading } : {}), legend, legendShapes }
+}
+
+function build(shapes: VShape[], connects: VConnect[], title: string, height = 0): ImportResult & { shapeOf: Record<string, string> } {
   const warnings: string[] = []
   const byId = new Map(shapes.map((s) => [s.id, s]))
   const kind = new Map(shapes.map((s) => [s, classify(s)]))
@@ -180,6 +310,8 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
     return ''
   }
   // lanes: in reading order, whichever way they run on the page (this app's own band for steps with no lane is not one)
+  const parts = drawingParts(shapes, connects, height)
+  const furniture = new Set([...parts.legendShapes, ...(parts.title ? [parts.title] : [])])
   const laneShapes = shapes.filter((s) => kind.get(s) === 'lane' && !/^no lane$/i.test(own(s)))
   const spread = (xs: number[]) => (xs.length ? Math.max(...xs) - Math.min(...xs) : 0)
   const stacked = spread(laneShapes.map((s) => centre(s).y)) >= spread(laneShapes.map((s) => centre(s).x))
@@ -203,11 +335,21 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
   // steps
   const isStep = (s: VShape) => {
     const k = kind.get(s)
-    if (!k || k === 'lane' || k === 'line' || k === 'skip') return false
+    if (!k || k === 'lane' || k === 'line' || k === 'skip' || furniture.has(s)) return false
     if (underLane(s) && !glued.has(s.id)) return false
     return !!s.text || glued.has(s.id)
   }
-  const found = shapes.filter(isStep).map((s) => ({ s, lane: laneFor(s) }))
+  const marks = new Map<VShape, VShape>()
+  const candidates = shapes.filter(isStep)
+  for (const s of candidates) {
+    if (own(s).trim() !== '+') continue
+    const c = centre(s)
+    const host = candidates
+      .filter((t) => t !== s && own(t).trim() !== '+' && c.x >= t.x && c.x <= t.x + t.w && c.y >= t.y && c.y <= t.y + t.h)
+      .sort((a, b) => a.w * a.h - b.w * b.h)[0]
+    if (host) marks.set(s, host)
+  }
+  const found = candidates.filter((s) => !marks.has(s)).map((s) => ({ s, lane: laneFor(s) }))
   if (!found.length) throw new Error('No steps were found in this drawing. A flowchart with shapes that have text in them can be read.')
   const laneIndex = (id?: string) => (id === undefined ? lanes.length : lanes.findIndex((l) => l.id === id))
   found.sort((a, b) => laneIndex(a.lane) - laneIndex(b.lane) || (stacked ? centre(a.s).x - centre(b.s).x : centre(b.s).y - centre(a.s).y))
@@ -255,13 +397,19 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
       else if (field === 'notes') notes = value
       else if (field === 'sla') sla = value
       else if (field === 'id') wanted = value
-      else meta[label] = value
+      else if (label !== 'Symbol') meta[label] = value
     }
     const label = s.text || `Step ${s.id}`
     const taken = nodes.map((n) => n.id)
     const id = wanted && ID_PATTERN.test(wanted) && !taken.includes(wanted) ? wanted : uniqueId(taken, slug(label, 'step'))
     const attachments: Attachment[] = s.links.map((l, i) => ({ id: `a${i + 1}`, title: l.title || titleFromAddress(l.url), url: l.url }))
     const subprocess: ProcessRef | undefined = sub.process ? { process: sub.process, ...(sub.step && ID_PATTERN.test(sub.step) ? { step: sub.step } : {}), ...(sub.path ? { path: sub.path } : {}) } : undefined
+    // a shape drawn as one of the key's kinds, or in a colour, keeps that look (a document or sub-process step already has its shape)
+    const drawn = shapeOfName(s.name)
+    const color = colourOf(s)
+    const implied = k === 'document' || k === 'process'
+    const look = { ...(!implied && (drawn === 'subprocess' || drawn === 'database' || drawn === 'document') ? { shape: drawn } : {}), ...(color ? { color } : {}) }
+    if (Object.keys(look).length) meta.look = look
     nodes.push({
       id,
       type: k,
@@ -279,6 +427,8 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
     nodeOf.set(s, id)
   }
 
+  for (const [mark, host] of marks) if (nodeOf.has(host)) nodeOf.set(mark, nodeOf.get(host)!)
+
   // links: a connector is glued to a shape at each end (a point on a shape inside a group counts for the shape that holds it)
   const stepOf = (sheet: string | undefined) => {
     for (let s = sheet === undefined ? undefined : byId.get(sheet); s; s = s.parent) {
@@ -294,21 +444,25 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
     else if (/^end/i.test(c.cell)) e.end = c.to
     ends.set(c.line, e)
   }
-  const edges: { id: string; source: string; target: string; label?: string }[] = []
+  const edges: Link[] = []
   let loose = 0
-  for (const line of shapes.filter((s) => kind.get(s) === 'line')) {
-    const e = ends.get(line.id)
-    let a = stepOf(e?.begin)
-    let b = stepOf(e?.end)
-    if (!a || !b || a === b) {
-      loose++
-      continue
-    }
+  let mended = 0
+  const lines = shapes.filter((s) => kind.get(s) === 'line')
+  const paths = new Map(lines.map((l) => [l, linePath(l)]))
+  const joins = joinLoose(lines, paths, found.map((x) => x.s), (l, end) => stepOf(ends.get(l.id)?.[end]), (s) => nodeOf.get(s))
+  for (const j of joins.links) {
+    let { source: a, target: b } = j
+    const line = j.line
     // an arrow head on the first end only means the link runs the other way
-    if (num(line.cells.BeginArrow) > 0 && line.cells.EndArrow !== undefined && num(line.cells.EndArrow) === 0) [a, b] = [b, a]
-    if (edges.some((x) => x.source === a && x.target === b && (x.label ?? '') === line.text)) continue
-    edges.push({ id: `e${edges.length + 1}`, source: a, target: b, ...(line.text ? { label: line.text } : {}) })
+    const back = num(line.cells.BeginArrow) > 0 && line.cells.EndArrow !== undefined && num(line.cells.EndArrow) === 0
+    if (back) [a, b] = [b, a]
+    if (edges.some((x) => x.source === a && x.target === b && (x.label ?? '') === j.label)) continue
+    if (j.mended) mended++
+    const path = back ? [...j.path].reverse() : j.path
+    edges.push({ id: `e${edges.length + 1}`, source: a, target: b, ...(j.label ? { label: j.label } : {}), metadata: { path, line: line.id, ...(j.mended ? { mended: true } : {}) } })
   }
+  loose = joins.loose.length
+  if (mended) warnings.push(`${mended === 1 ? 'One link was' : `${mended} links were`} not glued to a step at both ends in Visio and ${mended === 1 ? 'was' : 'were'} joined by where the line sits. Check ${mended === 1 ? 'it' : 'them'}.`)
   if (loose) warnings.push(`${loose === 1 ? 'One line is' : `${loose} lines are`} not attached to a step at both ends and ${loose === 1 ? 'was' : 'were'} left out.`)
   if (!edges.length && nodes.length > 1) warnings.push('No connectors were found, so the steps are not linked. Draw the links here.')
 
@@ -324,12 +478,15 @@ function build(shapes: VShape[], connects: VConnect[], title: string): ImportRes
   if (shapes.some((s) => kind.get(s) === 'skip' && /phase/i.test(s.name))) warnings.push('Phases were left out.')
   warnings.unshift('Visio’s layout and styling are not copied. The steps were laid out again; Tidy does that any time.')
 
-  const file: ProcessFile = { schemaVersion: 1, id: slug(title, 'process'), name: title, roles, ...(lanes.length ? { lanes } : {}), nodes, edges }
-  return { file: tidy(file), warnings }
+  const file: ProcessFile = { schemaVersion: 1, id: slug(title, 'process'), name: title, ...(parts.title ? { title: parts.title.text } : {}), ...(parts.legend.length ? { legend: parts.legend } : {}), roles, ...(lanes.length ? { lanes } : {}), nodes, edges }
+  return { file: tidy(file), warnings, shapeOf: Object.fromEntries([...nodeOf].filter(([s]) => !marks.has(s)).map(([s, id]) => [id, s.id])) }
 }
 
-/** Reads a .vsdx drawing: the first page that has shapes. Throws an Error with a readable message. */
-export function fromVsdx(data: Uint8Array, title = 'Imported drawing'): ImportResult {
+/** One page of a drawing as it was drawn: every shape where it sits (inches, y upwards) and what is glued to what. */
+export interface VsdxPage { name: string; /** the part of the package the page is in */ path: string; width: number; height: number; shapes: VShape[]; connects: VConnect[] }
+
+/** Every page of a .vsdx that is not a background, in order. Throws an Error with a readable message. */
+export function vsdxPages(data: Uint8Array): VsdxPage[] {
   let parts: Record<string, Uint8Array>
   let size = 0
   let oversize = false
@@ -372,28 +529,27 @@ export function fromVsdx(data: Uint8Array, title = 'Imported drawing'): ImportRe
   const pageRels = rels(`${dirOf(pagesPath)}_rels/${pagesPath.replace(/^.*\//, '')}.rels`)
   let pages = kids(parseXml(read(pagesPath)).children[0], 'Page')
     .filter((p) => p.attrs.Background !== '1')
-    .map((p) => ({ name: p.attrs.Name || p.attrs.NameU || '', path: resolve(dirOf(pagesPath), pageRels[kid(p, 'Rel')?.attrs['r:id'] ?? '']?.target ?? '') }))
+    .map((p) => ({ name: p.attrs.Name || p.attrs.NameU || '', sheet: cellsOf(kid(p, 'PageSheet') ?? p), path: resolve(dirOf(pagesPath), pageRels[kid(p, 'Rel')?.attrs['r:id'] ?? '']?.target ?? '') }))
     .filter((p) => parts[p.path])
   if (!pages.length) {
     pages = Object.keys(parts)
       .filter((k) => /^visio\/pages\/page\d+\.xml$/.test(k))
       .sort((a, b) => a.length - b.length || a.localeCompare(b))
-      .map((path) => ({ name: '', path }))
+      .map((path) => ({ name: '', path, sheet: {} as Record<string, string> }))
   }
   if (!pages.length) throw new Error('This Visio drawing has no pages.')
-  let chosen = pages[0]
-  let page = readPage(read(chosen.path), masters)
-  for (const p of pages) {
-    const r = readPage(read(p.path), masters)
-    if (r.shapes.length) {
-      chosen = p
-      page = r
-      break
-    }
-  }
-  const result = build(page.shapes, page.connects, title)
-  if (pages.length > 1) result.warnings.push(`The drawing has ${pages.length} pages. Only ${chosen.name ? `“${chosen.name}”` : 'the first one with shapes'} was imported.`)
-  return result
+  return pages.map((p) => ({ name: p.name, path: p.path, width: num(p.sheet.PageWidth, 11), height: num(p.sheet.PageHeight, 8.5), ...readPage(read(p.path), masters) }))
+}
+
+/** Reads a .vsdx drawing: the first page that has shapes. Throws an Error with a readable message. */
+export function fromVsdx(data: Uint8Array, title = 'Imported drawing', opts: { page?: number } = {}): ImportResult & { pages: string[]; page: number; shapeOf: Record<string, string> } {
+  const pages = vsdxPages(data)
+  // a page picked by its place in the drawing (0 is the first page that is not a background)
+  const page = opts.page !== undefined ? pages[opts.page] : (pages.find((p) => p.shapes.length) ?? pages[0]!)
+  if (!page) throw new Error(`This drawing has no page ${opts.page}.`)
+  const result = build(page.shapes, page.connects, title, page.height)
+  if (pages.length > 1 && opts.page === undefined) result.warnings.push(`The drawing has ${pages.length} pages. Only ${page.name ? `“${page.name}”` : 'the first one with shapes'} was imported.`)
+  return { ...result, pages: pages.map((p) => p.name), page: pages.indexOf(page) }
 }
 
 // ---- writing ----
@@ -429,6 +585,8 @@ interface Draw {
   text?: string
   size?: number
   bold?: boolean
+  /** further open lines drawn inside the shape */
+  extra?: [number, number][][]
   /** the text runs up the shape, inside a strip this wide */
   strip?: number
   data?: [string, string][]
@@ -452,8 +610,6 @@ const LAYER = '<Section N="Layer"><Row IX="0"><Cell N="Name" V="Connector"/><Cel
 const GLUE_BEGIN = '_WALKGLUE(BegTrigger,EndTrigger,WalkPreference)'
 const GLUE_END = '_WALKGLUE(EndTrigger,BegTrigger,WalkPreference)'
 const LINE_COLOR = '#475569'
-/** The one page of the drawing: the Pages part and the comments both name it */
-const PAGE_ID = 0
 
 /** Visio's own "Dynamic connector": a line that follows the shapes it is glued to and finds its own way between them. */
 const CONNECTOR_MASTER = `<Shape ID="1" OriginalID="0" Type="Shape" LineStyle="0" FillStyle="0" TextStyle="0">${[
@@ -503,11 +659,6 @@ const documentOutline = (w: number, h: number): [number, number][] => {
   for (let i = steps; i >= 0; i--) bottom.push([(w * i) / steps, base + wave * Math.sin((2 * Math.PI * i) / steps)])
   return [[0, h], [w, h], ...bottom, [0, h]]
 }
-/** A sub-process: a box with a bar down each side. The bars are drawn by going down and back up the same line. */
-const subprocessOutline = (w: number, h: number): [number, number][] => {
-  const bar = Math.min(w * 0.1, 0.16)
-  return [[0, 0], [w, 0], [w, h], [w - bar, h], [w - bar, 0], [w - bar, h], [bar, h], [bar, 0], [bar, h], [0, h], [0, 0]]
-}
 
 /** The drawing's comment author: the notes come from the change log, so no person is named as having written them */
 const COMMENT_AUTHOR = { name: 'Change log', initials: 'CL' }
@@ -526,9 +677,76 @@ export interface VsdxOptions {
 
 /** The process as a drawing Visio can open: lanes as bands, steps as flowchart shapes, links as connectors glued to them. */
 export function toVsdx(file: ProcessFile, opts: VsdxOptions = {}): { bytes: Uint8Array; warnings: string[] } {
+  return toVsdxSet([file], opts)
+}
+
+/** Several processes as one drawing, a page each, in the order given. The change-log notes in the options are the first process's. */
+export function toVsdxSet(files: ProcessFile[], opts: VsdxOptions = {}): { bytes: Uint8Array; warnings: string[] } {
+  if (!files.length) throw new Error('There is nothing to draw.')
+  const taken: string[] = []
+  const pages = files.map((file, i) => {
+    const base = clean(drawingOf(file)?.page ?? file.name ?? 'Process').slice(0, 31) || 'Process'
+    let name = base
+    for (let k = 2; taken.includes(name.toLowerCase()); k++) name = `${base.slice(0, 27)} (${k})`
+    taken.push(name.toLowerCase())
+    return { name, ...drawPage(file, i === 0 ? opts : {}) }
+  })
+  // the notes as the comments Visio shows under Review, each on its page
+  let count = 0
+  const comments = pages.flatMap((pg, i) => pg.comments.map((c) => `<CommentEntry AuthorID="1" PageID="${i}"${c.shape === undefined ? '' : ` ShapeID="${c.shape}"`} Date="${c.date}" EditDate="${c.date}" Done="0" CommentID="${++count}">${esc(clean(c.text))}</CommentEntry>`))
+  const warnings = ['Not yet tried in Visio itself. If a file does not open, tell me what Visio says.']
+  if (comments.length) warnings.push(`${comments.length === 1 ? 'One change-log note is' : `${comments.length} change-log notes are`} in the drawing as comments (in Visio: Review, then Show Comments). Each says which version it is from.`)
+  return { bytes: packDrawing(pages, comments), warnings }
+}
+
+interface Box { x: number; y: number; w: number; h: number }
+/** Where things sat in the drawing a process came from (inches, y upwards), so it can be drawn the same way again. */
+export interface DrawingMeta {
+  page?: string
+  titleBox?: Box
+  legendBox?: Box
+  notes?: (Box & { text: string; color?: string; links?: { step: string; toNote: boolean; path?: [number, number][] }[] })[]
+  /** where the key's heading and each of its entries sat, by their words */
+  keys?: (Box & { label: string })[]
+  /** the colour behind the word at the head of the key */
+  legendColor?: string
+  /** boxes of plain text in the page header, such as the document number */
+  stamps?: (Box & { text: string })[]
+}
+const drawingOf = (file: ProcessFile) => file.metadata?.drawing as DrawingMeta | undefined
+const boxOf = (s: Step) => s.metadata?.box as Box | undefined
+const SYMBOL_FILL = '#e2e8f0'
+
+/** The outline of a shape in its own inches, how rounded its corners are, and any lines inside it. */
+function outlineOf(shape: ShapeKind, w: number, h: number): { outline: [number, number][]; round: number; extra?: [number, number][][] } {
+  const box: [number, number][] = [[0, 0], [w, 0], [w, h], [0, h], [0, 0]]
+  if (shape === 'decision') return { outline: [[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2], [w / 2, 0]], round: 0 }
+  if (shape === 'terminator') return { outline: box, round: h / 2 }
+  if (shape === 'subprocess') {
+    const e = Math.min(w * 0.1, 0.15)
+    return { outline: box, round: 0, extra: [[[e, 0], [e, h]], [[w - e, 0], [w - e, h]]] }
+  }
+  if (shape === 'document') return { outline: documentOutline(w, h), round: 0 }
+  if (shape === 'database') {
+    const e = Math.min(h * 0.14, 0.18)
+    return { outline: [[0, e], [w * 0.2, 0], [w * 0.8, 0], [w, e], [w, h - e], [w * 0.8, h], [w * 0.2, h], [0, h - e], [0, e]], round: 0, extra: [[[0, h - e], [w * 0.2, h - 2 * e], [w * 0.8, h - 2 * e], [w, h - e]]] }
+  }
+  if (shape === 'note') return { outline: [[0, 0], [w, 0], [w, h * 0.75], [w * 0.85, h], [0, h], [0, 0]], round: 0 }
+  return { outline: box, round: 0.05 }
+}
+const SHAPE_NAME: Record<ShapeKind, string> = { task: 'Process', subprocess: 'Subprocess', decision: 'Decision', terminator: 'Start/End', document: 'Document', database: 'Database', note: 'Note', group: 'Group' }
+
+/** What the change log says about a shape or the page, to become a comment: the shape it is on (if any), when, and the words */
+interface PageNote { shape?: number; date: string; text: string }
+
+/** The shapes and connections of one page, and the change-log notes that belong on it. */
+function drawPage(file: ProcessFile, opts: VsdxOptions): { xml: string; width: number; height: number; comments: PageNote[] } {
   const L = layout(file)
   const IN = 1 / 96 // inches per pixel
   const M = 0.6 // margin
+  const drawing = drawingOf(file)
+  // drawn as it was when the steps remember where they sat; otherwise laid out from the lanes
+  const boxed = file.nodes.some(boxOf)
   const X = (x: number) => M + x * IN
   const Y = (y: number) => M + (L.height - y) * IN
   const HEAD = 28 * IN
@@ -572,9 +790,10 @@ export function toVsdx(file: ProcessFile, opts: VsdxOptions = {}): { bytes: Uint
       ? `<Section N="Hyperlink">${hyperlinks.map((l, i) => `<Row N="Row_${i + 1}">${cell('Description', clean(l.title))}${cell('Address', clean(l.url.trim()))}${cell('SubAddress', '')}${cell('ExtraInfo', '')}${cell('Frame', '')}${cell('SortKey', i + 1)}${cell('NewWindow', 0)}${cell('Default', 0)}${cell('Invisible', 0)}</Row>`).join('')}</Section>`
       : ''
     const frac = (v: number, d: number) => f(d ? v / d : 0)
+    const extra = (o.extra ?? []).map((path, k) => `<Section N="Geometry" IX="${k + 1}">${cell('NoFill', 1)}${path.map(([x, y], i) => `<Row T="${i ? 'RelLineTo' : 'RelMoveTo'}" IX="${i + 1}"><Cell N="X" V="${frac(x, o.w)}"/><Cell N="Y" V="${frac(y, o.h)}"/></Row>`).join('')}</Section>`).join('')
     const geom = `<Section N="Geometry" IX="0">${cell('NoFill', o.fill ? 0 : 1)}${cell('NoLine', 0)}${cell('NoShow', 0)}${cell('NoSnap', 0)}${cell('NoQuickDrag', 0)}${o.outline.map(([x, y], i) => `<Row T="${i ? 'RelLineTo' : 'RelMoveTo'}" IX="${i + 1}"><Cell N="X" V="${frac(x, o.w)}"/><Cell N="Y" V="${frac(y, o.h)}"/></Row>`).join('')}</Section>`
     const text = o.text ? `<Text>${esc(clean(o.text))}</Text>` : ''
-    return { id, name, xml: `<Shape ID="${id}" Type="Shape" Name="${esc(name)}" NameU="${esc(name)}">${cells.join('')}${charSection(o.size ?? 8, o.bold)}${paraSection}${prop}${linkRows}${geom}${text}</Shape>` }
+    return { id, name, xml: `<Shape ID="${id}" Type="Shape" Name="${esc(name)}" NameU="${esc(name)}">${cells.join('')}${charSection(o.size ?? 8, o.bold)}${paraSection}${prop}${linkRows}${geom}${extra}${text}</Shape>` }
   }
 
   /** A connector, written the way Visio writes its own: begin point at the origin, so it re-routes when a step it is glued to moves. */
@@ -618,24 +837,60 @@ export function toVsdx(file: ProcessFile, opts: VsdxOptions = {}): { bytes: Uint
     return { id, xml: `<Shape ID="${id}" Type="Shape" Name="${esc(name)}" NameU="${esc(name)}" Master="2">${cells.join('')}${charSection(8)}${paraSection}${control}<Section N="Geometry" IX="0">${rows.join('')}</Section>${text}</Shape>` }
   }
 
-  // lanes first, so everything else is drawn over them
+  // steps next, so the links can name what they are glued to
+  const roleName = (id: string) => file.roles.find((r) => r.id === id)?.name ?? id
+  // where every step goes, in page inches
+  const place = new Map<string, Box>()
+  if (boxed) {
+    const low = Math.min(...file.nodes.map((n) => boxOf(n)?.y ?? Infinity))
+    let spare = 0
+    for (const n of file.nodes) place.set(n.id, boxOf(n) ?? { x: M + 2.2 * spare++, y: low - 1.4, w: NODE_W * IN, h: NODE_H * IN })
+  } else {
+    for (const n of file.nodes) {
+      const q = L.at.get(n.id)
+      if (q) place.set(n.id, { x: X(q.x), y: Y(q.y + NODE_H), w: NODE_W * IN, h: NODE_H * IN })
+    }
+  }
+  const entries = shownLegend(file)
+  const legendCount = entries.length ? entries.length + 1 : 0
+  const kept = boxed ? [drawing?.titleBox, legendCount ? drawing?.legendBox : undefined, ...(drawing?.notes ?? []), ...(drawing?.stamps ?? [])].filter((x): x is Box => !!x) : []
+  const all = [...place.values(), ...kept]
+  // a key with nowhere of its own goes in a strip under everything else
+  const home = boxed ? drawing?.legendBox : undefined
+  const strip = legendCount && !home ? { x: M, y: Math.min(M, ...all.map((q) => q.y)) - 1.2, w: legendCount * 1.5, h: 0.8 } : undefined
+  const legendBox = legendCount ? home ?? strip : undefined
+  // entries go back where they were, found by their words (or by their order after one is reworded); a key that has
+  // gained or lost entries is drawn as an even row instead
+  const isHead = (label: string) => /^(legend|key)$/i.test(label)
+  const keys = boxed ? drawing?.keys ?? [] : []
+  const head = keys.find((k) => isHead(k.label))
+  const spots = keys.filter((k) => !isHead(k.label))
+  const free = [...spots]
+  const named = entries.map((item) => {
+    const i = free.findIndex((k) => k.label === item.label)
+    return i < 0 ? undefined : free.splice(i, 1)[0]
+  })
+  const seats = named.every(Boolean) && !free.length ? named : spots.length === named.length ? spots : undefined
+  // everything is moved up if anything would fall off the bottom of the page
+  const lift = Math.max(0, M / 2 - Math.min(M, ...all.map((q) => q.y), strip?.y ?? M))
+
+  // lanes first, so everything else is drawn over them (and lifted with everything else: the steps are)
   const rect = (w: number, h: number): [number, number][] => [[0, 0], [w, 0], [w, h], [0, h], [0, 0]]
   const laneXml: string[] = []
   const laneShape = new Map<string, number>()
-  L.bands.forEach((b, i) => {
+  ;(boxed ? [] : L.bands).forEach((b, i) => {
     const lane = file.lanes?.find((l) => l.id === b.id)
     const base = i % 2 ? '#e9eef2' : '#f4f6f8'
     const tint = hex(String(lane?.metadata?.color ?? ''))
     const w = L.width * IN
     const h = b.h * IN
-    const band = draw({ name: 'Swimlane', x: X(0), y: Y(b.y + b.h), w, h, outline: rect(w, h), fill: tint ? mix(tint, base, 0.16) : base, line: '#c5cfd8', weight: 0.0104, text: b.name, bold: true, size: 9, strip: HEAD })
+    const band = draw({ name: 'Swimlane', x: X(0), y: Y(b.y + b.h) + lift, w, h, outline: rect(w, h), fill: tint ? mix(tint, base, 0.16) : base, line: '#c5cfd8', weight: 0.0104, text: b.name, bold: true, size: 9, strip: HEAD })
     if (b.id) laneShape.set(b.id, band.id)
     laneXml.push(band.xml)
   })
+  let right = Math.max(boxed ? M : L.width * IN + M * 2, ...all.map((q) => q.x + q.w + M), legendBox ? legendBox.x + legendBox.w + M : 0)
+  let top = Math.max(boxed ? M : L.height * IN + M * 2, ...all.map((q) => q.y + q.h + M / 2))
 
-  // steps next, so the links can name what they are glued to
-  const roleName = (id: string) => file.roles.find((r) => r.id === id)?.name ?? id
-  const at = (id: string): Point | undefined => L.at.get(id)
   const steps = new Map<string, { id: number; name: string }>()
   const stepXml: string[] = []
   // what the change log says about a step, once more as Shape Data, for programs that do not show comments
@@ -647,42 +902,78 @@ export function toVsdx(file: ProcessFile, opts: VsdxOptions = {}): { bytes: Uint
     list.push(`${note.version}: ${note.text.replace(/\s+/g, ' ')}`)
     noteLines.set(note.target.id, list)
   }
-  const named = (ids: string[] | undefined) => (ids ?? []).map(roleName).join(', ')
+  const rolesOf = (ids: string[] | undefined) => (ids ?? []).map(roleName).join(', ')
   for (const n of file.nodes) {
-    const p = at(n.id)
-    if (!p) continue
-    const w = NODE_W * IN
-    const h = NODE_H * IN
+    const q = place.get(n.id)
+    if (!q) continue
     const raci = (l: Letter) => (n.raci?.[l] ?? []).map(roleName).join(', ')
-    const kept = [...new Set((n.attachments ?? []).map((a) => platformLabel(platformOf(a))))].join(', ')
+    const keptIn = [...new Set((n.attachments ?? []).map((a) => platformLabel(platformOf(a))))].join(', ')
     const hands = (n.handoffs ?? []).map((x) => `${x.label ? `${x.label}: ` : ''}${x.process}${x.step ? ` / ${x.step}` : ''}`).join('; ')
     const data: [string, string][] = [
       ['Responsible', raci('R')], ['Accountable', raci('A')], ['Consulted', raci('C')], ['Informed', raci('I')],
       ['Description', n.description ?? ''], ['Time limit', n.sla ?? ''], ['Notes', n.notes ?? ''],
-      ['Kept in', kept], ['Can edit', named(n.access?.editors)], ['Can read', named(n.access?.readers)],
+      ['Kept in', keptIn], ['Can edit', rolesOf(n.access?.editors)], ['Can read', rolesOf(n.access?.readers)],
       ['Process', n.subprocess?.process ?? ''], ['Process step', n.subprocess?.step ?? ''], ['Process file', n.subprocess?.path ?? ''],
       ['Hands off to', hands],
       ['Change notes', (noteLines.get(n.id) ?? []).join(' | ')],
       ['Step ID', n.id],
     ]
-    const diamond: [number, number][] = [[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2], [w / 2, 0]]
-    const round = n.type === 'start' || n.type === 'end' ? h / 2 : n.type === 'decision' || n.type === 'document' || n.type === 'process' ? 0 : 0.05
+    const look = lookOf(n)
+    const shape: ShapeKind = n.type === 'decision' ? 'decision' : look.shape ?? (n.type === 'start' || n.type === 'end' ? 'terminator' : n.type === 'document' ? 'document' : n.type === 'process' ? 'subprocess' : 'task')
+    const o = outlineOf(shape, q.w, q.h)
     const s = draw({
-      name: n.type === 'decision' ? 'Decision' : n.type === 'start' ? 'Start' : n.type === 'end' ? 'End' : n.type === 'document' ? 'Document' : n.type === 'process' ? 'Subprocess' : 'Process',
-      x: X(p.x),
-      y: Y(p.y + NODE_H),
-      w,
-      h,
-      outline: n.type === 'decision' ? diamond : n.type === 'document' ? documentOutline(w, h) : n.type === 'process' ? subprocessOutline(w, h) : rect(w, h),
-      fill: '#ffffff',
+      name: n.type === 'start' ? 'Start' : n.type === 'end' ? 'End' : SHAPE_NAME[shape],
+      x: q.x,
+      y: q.y + lift,
+      w: q.w,
+      h: q.h,
+      outline: o.outline,
+      extra: o.extra,
+      fill: hex(look.color ?? '') ?? '#ffffff',
       weight: n.type === 'end' ? 0.03 : 0.0156,
-      round,
-      text: n.label || n.id,
+      round: o.round,
+      text: n.metadata?.kind === 'junction' || n.metadata?.kind === 'group' ? '' : n.label || n.id,
       data,
       links: (n.attachments ?? []).map((a) => ({ title: a.title, url: a.url })),
     })
     steps.set(n.id, s)
     stepXml.push(s.xml)
+  }
+
+  // notes go back where they were, as long as their text is still on the file
+  const noted = [...file.nodes.map((n) => n.notes ?? ''), ...((file.metadata?.notes as string[] | undefined) ?? [])].join('\n')
+  const extras: string[] = []
+  const callouts: { from: { id: number; name: string }; to: { id: number; name: string }; a: Box; b: Box; path?: [number, number][] }[] = []
+  for (const note of boxed ? drawing?.notes ?? [] : []) {
+    if (!noted.includes(note.text.replace(/^(general )?note:?\s*/i, ''))) continue
+    const s = draw({ name: 'Note callout', x: note.x, y: note.y + lift, w: note.w, h: note.h, ...outlineOf('note', note.w, note.h), line: '#94a3b8', fill: hex(note.color ?? ''), text: note.text })
+    extras.push(s.xml)
+    for (const link of note.links ?? []) {
+      const other = steps.get(link.step)
+      const box = place.get(link.step)
+      if (other && box) callouts.push({ from: link.toNote ? other : s, to: link.toNote ? s : other, a: link.toNote ? box : note, b: link.toNote ? note : box, path: link.path })
+    }
+  }
+  if (file.title) {
+    const q = (boxed ? drawing?.titleBox : undefined) ?? { x: M, y: top, w: Math.max(4, Math.min(right - M * 2, 12)), h: 0.6 }
+    extras.push(draw({ name: 'Title', x: q.x, y: q.y + lift, w: q.w, h: q.h, outline: rect(q.w, q.h), line: 'none', text: file.title, size: 18, bold: true }).xml)
+    top = Math.max(top, q.y + q.h + M / 2)
+    right = Math.max(right, q.x + q.w + M / 2)
+  }
+  for (const st of boxed ? drawing?.stamps ?? [] : []) extras.push(draw({ name: 'Title stamp', x: st.x, y: st.y + lift, w: st.w, h: st.h, outline: rect(st.w, st.h), text: st.text }).xml)
+  if (legendBox) {
+    const unit = legendBox.w / legendCount
+    const w = unit * 0.9
+    const h = legendBox.h
+    const y = legendBox.y + lift
+    const top0 = seats && head ? { x: head.x, y: head.y + lift, w: head.w, h: head.h } : { x: legendBox.x, y, w, h }
+    extras.push(draw({ name: 'Legend heading', ...top0, outline: rect(top0.w, top0.h), line: 'none', text: 'LEGEND', bold: true, size: 9, fill: boxed ? hex(drawing?.legendColor ?? '') : undefined }).xml)
+    entries.forEach((item, i) => {
+      const seat = seats?.[i]
+      const q = seat ? { x: seat.x, y: seat.y + lift, w: seat.w, h: seat.h } : { x: legendBox.x + unit * (i + 1), y, w, h }
+      const o = outlineOf(item.shape, q.w, q.h)
+      extras.push(draw({ name: 'Legend item', ...q, outline: o.outline, extra: o.extra, round: o.round, fill: hex(item.color ?? '') ?? SYMBOL_FILL, text: item.label, size: 7, data: [['Symbol', item.shape]] }).xml)
+    })
   }
 
   // links: a polyline from one step to the other, glued to both
@@ -709,58 +1000,86 @@ export function toVsdx(file: ProcessFile, opts: VsdxOptions = {}): { bytes: Uint
   const wireShape = new Map<string, number>()
   const connects: string[] = []
   for (const e of file.edges) {
-    const a = at(e.source)
-    const b = at(e.target)
     const from = steps.get(e.source)
     const to = steps.get(e.target)
-    if (!a || !b || !from || !to) continue
-    const r = route(a, b)
-    const w = wire({ from: from.name, to: to.name, pts: r.pts.map((p) => [X(p.x), Y(p.y)] as [number, number]), mid: [X(r.mid.x), Y(r.mid.y)], text: e.label ?? e.condition })
+    if (!from || !to) continue
+    let pts: [number, number][]
+    let mid: [number, number]
+    if (boxed) {
+      const a = place.get(e.source)!
+      const b = place.get(e.target)!
+      const was = e.metadata?.path as [number, number][] | undefined
+      // the line as it was drawn, if it still runs between these two boxes; otherwise straight between their centres
+      const touches = (q: [number, number], box: Box) => q[0] >= box.x - 0.35 && q[0] <= box.x + box.w + 0.35 && q[1] >= box.y - 0.35 && q[1] <= box.y + box.h + 0.35
+      const same = was && was.length > 1 && touches(was[0]!, a) && touches(was[was.length - 1]!, b)
+      const centre = (q: Box): [number, number] => [q.x + q.w / 2, q.y + q.h / 2]
+      pts = (same ? was! : [centre(a), centre(b)]).map(([x, y]) => [x, y + lift] as [number, number])
+      const half = Math.floor((pts.length - 1) / 2)
+      mid = [(pts[half]![0] + pts[half + 1]![0]) / 2, (pts[half]![1] + pts[half + 1]![1]) / 2]
+    } else {
+      const r = route(L.at.get(e.source)!, L.at.get(e.target)!)
+      pts = r.pts.map((q) => [X(q.x), Y(q.y) + lift] as [number, number])
+      mid = [X(r.mid.x), Y(r.mid.y) + lift]
+    }
+    const w = wire({ from: from.name, to: to.name, pts, mid, text: e.label ?? e.condition })
     wireXml.push(w.xml)
     wireShape.set(e.id, w.id)
     connects.push(`<Connect FromSheet="${w.id}" FromCell="BeginX" FromPart="9" ToSheet="${from.id}" ToCell="PinX" ToPart="3"/>`)
     connects.push(`<Connect FromSheet="${w.id}" FromCell="EndX" FromPart="12" ToSheet="${to.id}" ToCell="PinX" ToPart="3"/>`)
   }
-  const shapes = [...laneXml, ...wireXml, ...stepXml]
-
-  // the change-log notes, as the comments Visio shows under Review: on the shape a note is about, or on the page
+  for (const c of callouts) {
+    const centre = (q: Box): [number, number] => [q.x + q.w / 2, q.y + q.h / 2]
+    const pts = (c.path && c.path.length > 1 ? c.path : [centre(c.a), centre(c.b)]).map(([x, y]) => [x, y + lift] as [number, number])
+    const w = wire({ from: c.from.name, to: c.to.name, pts, mid: pts[0]! })
+    wireXml.push(w.xml)
+    connects.push(`<Connect FromSheet="${w.id}" FromCell="BeginX" FromPart="9" ToSheet="${c.from.id}" ToCell="PinX" ToPart="3"/>`)
+    connects.push(`<Connect FromSheet="${w.id}" FromCell="EndX" FromPart="12" ToSheet="${c.to.id}" ToCell="PinX" ToPart="3"/>`)
+  }
+  // the change-log notes, to be comments on the shape a note is about, or on the page
   const shapeFor = (t: ExportNote['target']): number | undefined => {
     const id = t.id ?? ''
     return t.kind === 'step' ? steps.get(id)?.id : t.kind === 'link' ? wireShape.get(id) : t.kind === 'lane' ? laneShape.get(id) : undefined
   }
   const newest = notes.reduce((m, n) => (n.at && n.at > m ? n.at : m), '')
   const fallbackDate = opts.now ?? (newest || '2000-01-01T00:00:00Z')
-  const commentXml = notes.map((note, i) => {
+  const comments: PageNote[] = notes.map((note) => {
     const shape = shapeFor(note.target)
     const head = `${note.version} · ${shape === undefined && note.subject ? `${note.subject}: ` : ''}${note.about}`
-    const date = stamp(note.at, fallbackDate)
-    return `<CommentEntry AuthorID="1" PageID="${PAGE_ID}"${shape === undefined ? '' : ` ShapeID="${shape}"`} Date="${date}" EditDate="${date}" Done="0" CommentID="${i + 1}">${esc(clean(`${head}\n${note.text}`))}</CommentEntry>`
+    return { ...(shape === undefined ? {} : { shape }), date: stamp(note.at, fallbackDate), text: `${head}\n${note.text}` }
   })
+  const shapes = [...laneXml, ...wireXml, ...stepXml, ...extras]
+  return {
+    xml: `<PageContents ${NS}><Shapes>${shapes.join('')}</Shapes>${connects.length ? `<Connects>${connects.join('')}</Connects>` : ''}</PageContents>`,
+    width: right,
+    height: top + lift,
+    comments,
+  }
+}
 
-  const pageW = L.width * IN + M * 2
-  const pageH = L.height * IN + M * 2
+/** The pages as a .vsdx package, with the comments (one entry each, already written) that go with them. */
+function packDrawing(pages: { name: string; xml: string; width: number; height: number }[], commentXml: string[]): Uint8Array {
   const CT = 'application/vnd.ms-visio'
   const override = (part: string, type: string) => `<Override PartName="${part}" ContentType="${type}"/>`
   const rels = (...items: [string, string, string][]) => `${PROLOG}<Relationships xmlns="${PKG}">${items.map(([id, type, target]) => `<Relationship Id="${id}" Type="${type}" Target="${target}"/>`).join('')}</Relationships>`
   const parts: Record<string, string> = {
-    '[Content_Types].xml': `${PROLOG}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${override('/visio/document.xml', `${CT}.drawing.main+xml`)}${override('/visio/masters/masters.xml', `${CT}.masters+xml`)}${override('/visio/masters/master1.xml', `${CT}.master+xml`)}${override('/visio/pages/pages.xml', `${CT}.pages+xml`)}${override('/visio/pages/page1.xml', `${CT}.page+xml`)}${commentXml.length ? override('/visio/comments.xml', `${CT}.comments+xml`) : ''}</Types>`,
+    '[Content_Types].xml': `${PROLOG}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${override('/visio/document.xml', `${CT}.drawing.main+xml`)}${override('/visio/masters/masters.xml', `${CT}.masters+xml`)}${override('/visio/masters/master1.xml', `${CT}.master+xml`)}${override('/visio/pages/pages.xml', `${CT}.pages+xml`)}${pages.map((_, i) => override(`/visio/pages/page${i + 1}.xml`, `${CT}.page+xml`)).join('')}${commentXml.length ? override('/visio/comments.xml', `${CT}.comments+xml`) : ''}</Types>`,
     '_rels/.rels': rels(['rId1', `${REL}/document`, 'visio/document.xml']),
     'visio/document.xml': `${PROLOG}<VisioDocument ${NS}><DocumentSettings TopPage="0" DefaultTextStyle="0" DefaultLineStyle="0" DefaultFillStyle="0"><GlueSettings>9</GlueSettings><SnapSettings>65847</SnapSettings><SnapExtensions>34</SnapExtensions><SnapAngles/><DynamicGridEnabled>1</DynamicGridEnabled><ProtectStyles>0</ProtectStyles><ProtectShapes>0</ProtectShapes><ProtectMasters>0</ProtectMasters><ProtectBkgnds>0</ProtectBkgnds></DocumentSettings><StyleSheets><StyleSheet ID="0" Name="No Style" NameU="No Style"><Cell N="EnableLineProps" V="1"/><Cell N="EnableFillProps" V="1"/><Cell N="EnableTextProps" V="1"/><Cell N="HideForApply" V="0"/><Cell N="LineWeight" V="0.01041666666666667"/><Cell N="LineColor" V="0"/><Cell N="LinePattern" V="1"/><Cell N="FillForegnd" V="1"/><Cell N="FillPattern" V="1"/></StyleSheet></StyleSheets></VisioDocument>`,
     'visio/_rels/document.xml.rels': rels(['rId1', `${REL}/masters`, 'masters/masters.xml'], ['rId2', `${REL}/pages`, 'pages/pages.xml'], ...(commentXml.length ? [['rId3', `${REL}/comments`, 'comments.xml'] as [string, string, string]] : [])),
     'visio/masters/masters.xml': `${PROLOG}<Masters ${NS}><Master ID="2" NameU="Dynamic connector" IsCustomNameU="1" Name="Dynamic connector" IsCustomName="1" Prompt="This connector automatically routes between the shapes it connects." IconSize="1" AlignName="2" MatchByName="1" IconUpdate="0" UniqueID="{002A9508-0000-0000-8E40-00608CF305B2}" BaseID="{F7290A45-E3AD-11D2-AE4F-006008C9F5A9}" PatternFlags="0" Hidden="0" MasterType="0"><PageSheet LineStyle="0" FillStyle="0" TextStyle="0"><Cell N="PageWidth" V="3.93701"/><Cell N="PageHeight" V="3.93701"/><Cell N="PageScale" V="1"/><Cell N="DrawingScale" V="1"/>${LAYER}</PageSheet><Rel r:id="rId1"/></Master></Masters>`,
     'visio/masters/_rels/masters.xml.rels': rels(['rId1', `${REL}/master`, 'master1.xml']),
     'visio/masters/master1.xml': `${PROLOG}<MasterContents ${NS}><Shapes>${CONNECTOR_MASTER}</Shapes></MasterContents>`,
-    'visio/pages/pages.xml': `${PROLOG}<Pages ${NS}><Page ID="${PAGE_ID}" Name="${esc(clean(file.name ?? 'Process')).slice(0, 31) || 'Process'}" NameU="Page-1" ViewScale="-1"><PageSheet LineStyle="0" FillStyle="0" TextStyle="0"><Cell N="PageWidth" V="${f(pageW)}"/><Cell N="PageHeight" V="${f(pageH)}"/><Cell N="PageScale" V="1"/><Cell N="DrawingScale" V="1"/>${LAYER}</PageSheet><Rel r:id="rId1"/></Page></Pages>`,
-    'visio/pages/_rels/pages.xml.rels': rels(['rId1', `${REL}/page`, 'page1.xml']),
-    'visio/pages/_rels/page1.xml.rels': rels(['rId1', `${REL}/master`, '../masters/master1.xml']),
-    'visio/pages/page1.xml': `${PROLOG}<PageContents ${NS}><Shapes>${shapes.join('')}</Shapes>${connects.length ? `<Connects>${connects.join('')}</Connects>` : ''}</PageContents>`,
+    'visio/pages/pages.xml': `${PROLOG}<Pages ${NS}>${pages.map((pg, i) => `<Page ID="${i}" Name="${esc(pg.name)}" NameU="Page-${i + 1}" ViewScale="-1"><PageSheet LineStyle="0" FillStyle="0" TextStyle="0"><Cell N="PageWidth" V="${f(pg.width)}"/><Cell N="PageHeight" V="${f(pg.height)}"/><Cell N="PageScale" V="1"/><Cell N="DrawingScale" V="1"/>${LAYER}</PageSheet><Rel r:id="rId${i + 1}"/></Page>`).join('')}</Pages>`,
+    'visio/pages/_rels/pages.xml.rels': rels(...pages.map((_, i): [string, string, string] => [`rId${i + 1}`, `${REL}/page`, `page${i + 1}.xml`])),
   }
+  pages.forEach((pg, i) => {
+    parts[`visio/pages/_rels/page${i + 1}.xml.rels`] = rels(['rId1', `${REL}/master`, '../masters/master1.xml'])
+    parts[`visio/pages/page${i + 1}.xml`] = PROLOG + pg.xml
+  })
   if (commentXml.length) {
     parts['visio/comments.xml'] = `${PROLOG}<Comments ${NS} ShowCommentTags="1"><AuthorList><AuthorEntry ID="1" Name="${COMMENT_AUTHOR.name}" Initials="${COMMENT_AUTHOR.initials}"/></AuthorList><CommentList>${commentXml.join('')}</CommentList></Comments>`
   }
   const files: Record<string, Uint8Array> = {}
   for (const [name, xml] of Object.entries(parts)) files[name] = strToU8(xml)
-  const warnings = ['Not yet tried in Visio itself. If a file does not open, tell me what Visio says.']
-  if (commentXml.length) warnings.push(`${commentXml.length === 1 ? 'One change-log note is' : `${commentXml.length} change-log notes are`} in the drawing as comments (in Visio: Review, then Show Comments). Each says which version it is from.`)
-  return { bytes: zipSync(files, { level: 6, mtime: Date.UTC(2000, 0, 1) }), warnings }
+  return zipSync(files, { level: 6, mtime: Date.UTC(2000, 0, 1) })
 }

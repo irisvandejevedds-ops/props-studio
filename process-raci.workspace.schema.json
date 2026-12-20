@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:process-raci-studio:workspace:1",
-  "title": "Process-RACI Studio workspace file",
+  "title": "Props Studio workspace file",
   "description": "What every process in one folder, repository or browser store shares: the roles, the people who fill them, and the groups that organise the processes. Stored as workspace.raci-workspace.json at the root.",
   "$comment": "The application must also check what this schema does not: ids are unique within roles, people and groups, every role a person fills exists, every group's parent exists and groups do not sit inside themselves. A process role is matched to a workspace role by id, then by name.",
   "type": "object",

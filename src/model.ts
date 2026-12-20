@@ -1,7 +1,8 @@
+import type { ShapeKind } from './types'
 // Edits on a process file. Every function returns a new file; nothing is changed in place.
 import { titleFromAddress } from './attachments'
-import { COL_W, GAP, LABEL_W, LANE_H, NODE_H, NODE_W, PAD, bandAt, layout, columns } from './layout'
-import { LETTERS, STEP_TYPES, hasRaci, type Access, type Attachment, type Handoff, type Letter, type Lane, type Link, type Point, type ProcessFile, type ProcessRef, type Raci, type Role, type Step } from './types'
+import { COL_W, GAP, LABEL_W, LANE_H, NODE_H, NODE_W, PAD, bandAt, layout, columns, neaten } from './layout'
+import { LETTERS, SHAPES, STEP_TYPES, hasRaci, type Access, type Attachment, type Handoff, type Letter, type Lane, type Link, type Point, type ProcessFile, type ProcessRef, type Raci, type Role, type Step } from './types'
 
 export * from './types'
 export { COL_W, GAP, LABEL_W, LANE_H, NODE_H, NODE_W, PAD, layout, columns } from './layout'
@@ -35,8 +36,10 @@ const round = (p: Point): Point => ({ x: Math.round(p.x), y: Math.round(p.y) })
 
 // ---- process ----
 
-export function setProcessInfo(file: ProcessFile, patch: { name?: string; description?: string }): ProcessFile {
+export function setProcessInfo(file: ProcessFile, patch: { name?: string; description?: string; title?: string; legend?: ProcessFile['legend'] }): ProcessFile {
   const next = { ...file }
+  if ('title' in patch) next.title = patch.title || undefined
+  if ('legend' in patch) next.legend = patch.legend?.length ? patch.legend : undefined
   if ('name' in patch) next.name = patch.name || undefined
   if ('description' in patch) next.description = patch.description || undefined
   return next
@@ -100,20 +103,73 @@ export function duplicateStep(file: ProcessFile, id: string): { file: ProcessFil
 
 /** Removes a step and every link that touches it. */
 export function deleteStep(file: ProcessFile, id: string): ProcessFile {
-  return {
-    ...file,
-    nodes: file.nodes.filter((n) => n.id !== id),
-    edges: file.edges.filter((e) => e.source !== id && e.target !== id),
-  }
+  return deleteSteps(file, [id])
 }
 
 /** Removes several steps, and every link that touched one of them, as one edit. */
 export function deleteSteps(file: ProcessFile, ids: Iterable<string>): ProcessFile {
   const gone = new Set(ids)
+  // a group whose last step goes, goes with it
+  for (const g of file.nodes) {
+    if (g.metadata?.kind !== 'group') continue
+    const members = file.nodes.filter((n) => n.metadata?.group === g.id)
+    if (members.length && members.every((n) => gone.has(n.id))) gone.add(g.id)
+  }
   return {
     ...file,
-    nodes: file.nodes.filter((n) => !gone.has(n.id)),
+    nodes: file.nodes.filter((n) => !gone.has(n.id)).map((n) => (gone.has(n.metadata?.group as string) ? inGroup(n, undefined) : n)),
     edges: file.edges.filter((e) => !gone.has(e.source) && !gone.has(e.target)),
+  }
+}
+
+// ---- groups and looks ----
+
+function inGroup(step: Step, group: string | undefined): Step {
+  const { group: _old, ...rest } = step.metadata ?? {}
+  const metadata = group ? { ...rest, group } : rest
+  return { ...step, metadata: Object.keys(metadata).length ? metadata : undefined }
+}
+
+/** Draws a frame round the steps. A step is in one group at a time, and a group left empty is removed. */
+export function groupSteps(file: ProcessFile, ids: Iterable<string>, opts: { label?: string; color?: string } = {}): { file: ProcessFile; id: string } | null {
+  const want = new Set(ids)
+  const members = file.nodes.filter((n) => want.has(n.id) && n.metadata?.kind !== 'group')
+  if (!members.length) return null
+  const chosen = new Set(members.map((n) => n.id))
+  const id = uniqueId(file.nodes.map((n) => n.id), 'group')
+  const L = layout(file)
+  const position = { x: Math.min(...members.map((n) => L.rel.get(n.id)!.x)), y: Math.min(...members.map((n) => L.rel.get(n.id)!.y)) }
+  const frame: Step = { id, type: 'task', label: opts.label ?? 'Group', lane: members[0]!.lane, position, metadata: { kind: 'group', ...(opts.color ? { look: { color: opts.color } } : {}) } }
+  const nodes = [frame, ...file.nodes.map((n) => (chosen.has(n.id) ? inGroup(n, id) : n))]
+  const holds = (list: Step[], g: string) => list.some((n) => n.metadata?.group === g)
+  const emptied = file.nodes.filter((g) => g.metadata?.kind === 'group' && holds(file.nodes, g.id) && !holds(nodes, g.id)).map((g) => g.id)
+  return { file: deleteSteps({ ...file, nodes }, emptied), id }
+}
+
+/** Takes the frame away and leaves its steps where they are. */
+export function ungroup(file: ProcessFile, id: string): ProcessFile {
+  return deleteSteps({ ...file, nodes: file.nodes.map((n) => (n.metadata?.group === id ? inGroup(n, undefined) : n)) }, [id])
+}
+
+/** Sets or clears (null) the shape and colour of steps; what is not mentioned stays. */
+export function setLook(file: ProcessFile, ids: Iterable<string>, patch: { shape?: ShapeKind | null; color?: string | null; entry?: string }): ProcessFile {
+  const want = new Set(ids)
+  return {
+    ...file,
+    nodes: file.nodes.map((n) => {
+      if (!want.has(n.id)) return n
+      const { look: old, ...rest } = n.metadata ?? {}
+      const look: { shape?: ShapeKind; color?: string; entry?: string } = { ...(old as object | undefined) }
+      // a style chosen by hand no longer follows a legend entry
+      delete look.entry
+      if (patch.entry) look.entry = patch.entry
+      if (patch.shape === null) delete look.shape
+      else if (patch.shape) look.shape = patch.shape
+      if (patch.color === null) delete look.color
+      else if (patch.color) look.color = patch.color
+      const metadata = Object.keys(look).length ? { ...rest, look } : rest
+      return { ...n, metadata: Object.keys(metadata).length ? metadata : undefined }
+    }),
   }
 }
 
@@ -167,7 +223,8 @@ export function parseClip(text: string): StepClip | null {
   const clip = { roles: [], lanes: [], edges: [], ...data } as StepClip
   try {
     // the same checks a file gets on opening: shapes, unique ids, and every reference points at something in the clip
-    checkProcess({ schemaVersion: 1, id: 'clip', roles: clip.roles, lanes: clip.lanes, nodes: clip.nodes, edges: clip.edges })
+    const checked = checkProcess({ schemaVersion: 1, id: 'clip', roles: clip.roles, lanes: clip.lanes, nodes: clip.nodes, edges: clip.edges })
+    clip.nodes = checked.nodes
   } catch {
     return null
   }
@@ -235,6 +292,12 @@ export function pasteSteps(file: ProcessFile, clip: StepClip, opts: { nudge?: nu
       if (mapped.length) raci[l] = [...new Set(mapped)]
     }
     const { lane: _lane, raci: _raci, position: _position, access: _access, ...rest } = structuredClone(n)
+    // a pasted step stays with its group only when the group came with it
+    if (rest.metadata?.group) {
+      const group = idMap.get(rest.metadata.group as string)
+      if (group) rest.metadata.group = group
+      else delete rest.metadata.group
+    }
     const at = freeSpot(work, lane, { x: (n.position?.x ?? 20) + shift, y: (n.position?.y ?? 20) + shift })
     const access = cleanAccess({
       editors: (n.access?.editors ?? []).map((r) => roleMap.get(r)).filter((r): r is string => !!r),
@@ -396,10 +459,51 @@ export function setSubprocess(step: Step, ref: ProcessRef | undefined): Step {
 
 // ---- links ----
 
+/** Keeps the corners someone gave a line, or forgets them (undefined), so that it is traced again. */
+export function setVia(file: ProcessFile, id: string, via: Point[] | undefined): ProcessFile {
+  return {
+    ...file,
+    edges: file.edges.map((e) => {
+      if (e.id !== id) return e
+      const { via: _old, ...rest } = e.metadata ?? {}
+      const metadata = via?.length ? { ...rest, via: via.map(round) } : rest
+      return { ...e, metadata: Object.keys(metadata).length ? metadata : undefined }
+    }),
+  }
+}
+
+/** Forgets every hand-made line shape. */
+export const straightenAll = (file: ProcessFile): ProcessFile => file.edges.reduce((f, e) => (e.metadata?.via ? setVia(f, e.id, undefined) : f), file)
+
+/** A line whose two blocks moved together keeps its shape and goes with them. */
+export function carryBends(before: ProcessFile, after: ProcessFile): ProcessFile {
+  const a = layout(before).at
+  const b = layout(after).at
+  const delta = (id: string) => ({ x: (b.get(id)?.x ?? 0) - (a.get(id)?.x ?? 0), y: (b.get(id)?.y ?? 0) - (a.get(id)?.y ?? 0) })
+  return after.edges.reduce((f, e) => {
+    const via = e.metadata?.via as Point[] | undefined
+    if (!via) return f
+    const s = delta(e.source)
+    const t = delta(e.target)
+    if ((!s.x && !s.y) || Math.abs(s.x - t.x) > 1 || Math.abs(s.y - t.y) > 1) return f
+    return setVia(f, e.id, via.map((p) => ({ x: p.x + s.x, y: p.y + s.y })))
+  }, after)
+}
+
 export function addLink(file: ProcessFile, source: string, target: string, label?: string): ProcessFile {
   if (source === target || file.edges.some((e) => e.source === source && e.target === target)) return file
   if (!file.nodes.some((n) => n.id === source) || !file.nodes.some((n) => n.id === target)) return file
   return { ...file, edges: [...file.edges, { id: nextEdgeId(file), source, target, ...(label ? { label } : {}) }] }
+}
+
+/** Moves one end of a link to another block. Nothing changes if that would loop on itself or double an existing link. */
+export function moveEnd(file: ProcessFile, id: string, end: 'source' | 'target', step: string): ProcessFile {
+  const e = file.edges.find((x) => x.id === id)
+  if (!e || e[end] === step || !file.nodes.some((n) => n.id === step)) return file
+  const next = { ...e, [end]: step }
+  if (next.source === next.target || file.edges.some((x) => x.id !== id && x.source === next.source && x.target === next.target)) return file
+  // the shape it was dragged into belonged to the old blocks
+  return setVia({ ...file, edges: file.edges.map((x) => (x.id === id ? next : x)) }, id, undefined)
 }
 
 export function updateLink(file: ProcessFile, id: string, patch: Partial<Pick<Link, 'label' | 'condition'>>): ProcessFile {
@@ -583,12 +687,24 @@ export function tidy(file: ProcessFile): ProcessFile {
   return { ...file, nodes: file.nodes.map((n) => ({ ...n, position: round(L.rel.get(n.id)!) })) }
 }
 
+/** Tidy: keeps the arrangement and neatens it. With lanes, or before anything has a place, it is laid out afresh. */
+export function tidyUp(file: ProcessFile): ProcessFile {
+  const placed = file.nodes.filter((n) => n.position && n.metadata?.kind !== 'group')
+  if (file.lanes?.length || placed.length < file.nodes.filter((n) => n.metadata?.kind !== 'group').length) return tidy(file)
+  const at = new Map(placed.map((n) => [n.id, { ...n.position! }]))
+  const points = [...at.values()]
+  neaten(points, NODE_H / 2)
+  const minX = Math.min(...points.map((p) => p.x))
+  const minY = Math.min(...points.map((p) => p.y))
+  return { ...file, nodes: file.nodes.map((n) => (at.has(n.id) ? { ...n, position: { x: Math.round(at.get(n.id)!.x - minX + PAD), y: Math.round(at.get(n.id)!.y - minY + PAD) } } : n)) }
+}
+
 /** Rebuilds the lanes from the roles: one lane per role, or one per department. Returns the same file if no step has a role. */
 export function regroup(file: ProcessFile, by: 'role' | 'department'): ProcessFile {
   const role = new Map(file.roles.map((r) => [r.id, r]))
   const label = (r: Role) => (by === 'role' ? r.name : r.department?.trim() || r.name)
   const owner = (s: Step) => {
-    const id = s.raci?.R?.find((x) => role.has(x)) ?? s.raci?.A?.find((x) => role.has(x))
+    const id = [...(s.raci?.R ?? []), ...(s.raci?.A ?? [])].find((x) => role.has(x))
     return id ? label(role.get(id)!) : undefined
   }
   const laneOf = new Map<string, string>()
@@ -637,15 +753,15 @@ export const raciSteps = (file: ProcessFile) => file.nodes.filter(hasRaci)
 // ---- files ----
 
 const KEYS = {
-  file: ['$schema', 'schemaVersion', 'id', 'name', 'description', 'roles', 'lanes', 'nodes', 'edges', 'metadata'],
+  file: ['$schema', 'schemaVersion', 'id', 'name', 'title', 'description', 'legend', 'roles', 'lanes', 'nodes', 'edges', 'comments', 'metadata'],
   role: ['id', 'name', 'department', 'metadata'],
   lane: ['id', 'name', 'roles', 'metadata'],
-  node: ['id', 'type', 'label', 'lane', 'position', 'description', 'sla', 'notes', 'raci', 'attachments', 'access', 'subprocess', 'handoffs', 'metadata'],
+  node: ['id', 'type', 'label', 'lane', 'position', 'description', 'sla', 'notes', 'raci', 'attachments', 'access', 'subprocess', 'handoffs', 'comments', 'metadata'],
   attachment: ['id', 'title', 'url', 'platform'],
   access: ['editors', 'readers'],
   ref: ['process', 'step', 'path'],
   handoff: ['id', 'process', 'step', 'path', 'label'],
-  edge: ['id', 'source', 'target', 'label', 'condition', 'metadata'],
+  edge: ['id', 'source', 'target', 'label', 'condition', 'comments', 'metadata'],
 }
 
 function ordered(o: object, keys: string[]): Record<string, unknown> {
@@ -691,6 +807,18 @@ export function shapeProblems(data: unknown): string[] {
   id(data.id, 'The process')
   for (const key of ['roles', 'nodes', 'edges'] as const) if (!Array.isArray(data[key])) out.push(`"${key}" must be a list`)
   if (data.lanes !== undefined && !Array.isArray(data.lanes)) out.push('"lanes" must be a list')
+  const commentProblems = (v: unknown, what: string) => {
+    if (v === undefined) return
+    if (!Array.isArray(v)) return void out.push(`${what} comments must be a list`)
+    for (const c of v) {
+      if (!isObj(c) || typeof c.id !== 'string' || typeof c.text !== 'string' || typeof c.author !== 'string' || typeof c.at !== 'string' || (c.resolved !== undefined && typeof c.resolved !== 'boolean') || (c.about !== undefined && c.about !== 'raci' && c.about !== 'record')) {
+        return void out.push(`${what} has a comment that needs an id, author, at, and text`)
+      }
+    }
+  }
+  commentProblems(data.comments, 'The process')
+  if (data.title !== undefined && typeof data.title !== 'string') out.push('"title" must be text')
+  if (data.legend !== undefined && !(Array.isArray(data.legend) && data.legend.every((i) => isObj(i) && typeof i.label === 'string' && (SHAPES as readonly unknown[]).includes(i.shape) && (i.color === undefined || typeof i.color === 'string')))) out.push(`"legend" must be a list of {label, shape, color}, with shape one of ${SHAPES.join(', ')}`)
   const list = (key: string) => (Array.isArray(data[key]) ? (data[key] as unknown[]) : [])
   list('roles').forEach((r, i) => {
     if (!isObj(r)) return void out.push(`Role ${i + 1} is not an object`)
@@ -737,6 +865,16 @@ export function shapeProblems(data: unknown): string[] {
           if (typeof h.process !== 'string' || !h.process || typeof h.step !== 'string' || !h.step) out.push(`${name} hand-off ${k + 1} needs a process and a step`)
         })
     }
+    commentProblems(n.comments, name)
+    // the fields the Props Studio line used before the two lines were merged: still read, then turned into the ones above
+    if (n.opens !== undefined && (typeof n.opens !== 'string' || !ID_PATTERN.test(n.opens))) out.push(`${name} opens must be the id of another process`)
+    if (n.record !== undefined) {
+      if (!isObj(n.record)) out.push(`${name} record must be an object`)
+      else {
+        for (const k of ['responsible', 'readers', 'editors']) if (n.record[k] !== undefined && !(Array.isArray(n.record[k]) && (n.record[k] as unknown[]).every((x) => typeof x === 'string'))) out.push(`${name} record.${k} must be a list of role ids`)
+        if (n.record.link !== undefined && typeof n.record.link !== 'string') out.push(`${name} record.link must be text`)
+      }
+    }
     if (n.raci !== undefined) {
       if (!isObj(n.raci)) out.push(`${name} raci must be an object`)
       else for (const l of LETTERS) if (n.raci[l] !== undefined && !(Array.isArray(n.raci[l]) && (n.raci[l] as unknown[]).every((x) => typeof x === 'string'))) out.push(`${name} raci.${l} must be a list of role ids`)
@@ -746,6 +884,7 @@ export function shapeProblems(data: unknown): string[] {
     if (!isObj(e)) return void out.push(`Link ${i + 1} is not an object`)
     id(e.id, `Link ${i + 1}`)
     if (typeof e.source !== 'string' || typeof e.target !== 'string') out.push(`Link "${String(e.id)}" needs a source and a target`)
+    commentProblems(e.comments, `Link "${String(e.id)}"`)
   })
   return out
 }
@@ -793,10 +932,47 @@ const summarize = (list: string[]) => list.slice(0, 5).join('. ') + (list.length
 export function checkProcess(data: unknown): ProcessFile {
   const shape = shapeProblems(data)
   if (shape.length) throw new Error(summarize(shape))
-  const file = data as ProcessFile
+  const file = upgradeLegacy(data as ProcessFile)
   const refs = integrity(file)
   if (refs.length) throw new Error(summarize(refs))
   return file
+}
+
+// ---- files written by the Props Studio line ----
+
+/** What that line wrote on a step: who looks after a document and where it is in `record`, and the process a step opens in `opens`. */
+interface LegacyStep extends Step { opens?: string; record?: { responsible?: string[]; readers?: string[]; editors?: string[]; link?: string } }
+
+function upgradeStep(n: Step): Step {
+  const { opens, record, ...rest } = n as LegacyStep
+  if (opens === undefined && record === undefined) return n
+  let step: Step = rest
+  if (opens && !step.subprocess) step = { ...step, subprocess: { process: opens } }
+  if (record) {
+    // who looks after a document is its R in the RACI, like for any other step
+    const R = [...new Set([...(step.raci?.R ?? []), ...(record.responsible ?? [])])]
+    if (R.length) step = { ...step, raci: { ...step.raci, R } }
+    const access = cleanAccess({
+      editors: [...new Set([...(step.access?.editors ?? []), ...(record.editors ?? [])])],
+      readers: [...new Set([...(step.access?.readers ?? []), ...(record.readers ?? [])])],
+    })
+    if (access) step = { ...step, access }
+    const url = record.link?.trim()
+    if (url && !(step.attachments ?? []).some((a) => a.url === url)) {
+      const taken = (step.attachments ?? []).map((a) => a.id)
+      step = { ...step, attachments: [...(step.attachments ?? []), { id: uniqueId(taken, 'link'), title: titleFromAddress(url), url }] }
+    }
+  }
+  return step
+}
+
+/**
+ * Files saved before the two lines of this app were merged may use `record` and `opens`. They mean what `raci.R`,
+ * `access`, `attachments` and `subprocess` mean here, so they are read as those and not kept: nothing is lost, and the
+ * next save writes the new fields. A file without them comes back unchanged.
+ */
+export function upgradeLegacy(file: ProcessFile): ProcessFile {
+  return file.nodes.some((n) => 'opens' in n || 'record' in n) ? { ...file, nodes: file.nodes.map(upgradeStep) } : file
 }
 
 /** Parses a .raci.json text. Throws an Error with a readable message. */

@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { copyFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync } from 'node:fs'
 
 mkdirSync('dist', { recursive: true })
 await build({
@@ -12,3 +12,5 @@ await build({
   define: { 'process.env.NODE_ENV': '"production"' },
 })
 copyFileSync('src/index.html', 'dist/index.html')
+// The manifest and icons the page links to (the service worker only registers from the portable file).
+for (const f of readdirSync('src/pwa')) copyFileSync(`src/pwa/${f}`, `dist/${f}`)

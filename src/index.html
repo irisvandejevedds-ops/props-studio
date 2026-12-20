@@ -2,15 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Process RACI Studio</title>
+<title>Props Studio</title>
 <meta name="claude:search" content="An editor for process maps and RACI tables. Draw a process as swimlanes, say who is Responsible, Accountable, Consulted and Informed for each step, check it for gaps, and keep it as one JSON file in this browser, a folder or a GitHub repository. Select several steps, copy and paste them between processes, and export pictures, a printable report page, a Visio drawing, Mermaid, Markdown, CSV and task-board files. Import Visio flowcharts and tables.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<meta name="theme-color" content="#0b6e75">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <div id="root"></div>
 <script src="app.js"></script>
+<script id="pwa">if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && document.querySelector('link[rel=manifest]') && location.pathname.endsWith('props-studio.html')) navigator.serviceWorker.register('sw.js').catch(function () {})</script>
 </body>
 </html>

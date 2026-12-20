@@ -4,7 +4,7 @@ import { ReactFlowProvider } from '@xyflow/react'
 import { exportText, importText } from './codecs'
 import { bandAt } from './layout'
 import {
-  NODE_H, STEP_TYPES, addLink, addStep, changeLane, changeLanes, copySteps, deleteLink, deleteStep, deleteSteps, duplicateStep, flowOrder, layout, moveStep, moveSteps, parseClip, pasteSteps, reverseLink, setStepType, tidy,
+  NODE_H, STEP_TYPES, addLink, addStep, changeLane, changeLanes, copySteps, deleteLink, deleteStep, deleteSteps, duplicateStep, flowOrder, groupSteps, layout, setLook, setVia, moveEnd, straightenAll, carryBends, ungroup, moveStep, moveSteps, parseClip, pasteSteps, reverseLink, setStepType, tidy, tidyUp,
   type Point, type ProcessFile, type StepClip,
 } from './model'
 import { SettingsProvider, useSettings } from './settings'
@@ -14,8 +14,15 @@ import { exportNotes } from './changelog'
 import { useVersions } from './useVersions'
 import { byStep, validate, type Issue } from './validate'
 import { Canvas, type CanvasApi, type ContextTarget, type Selection } from './ui/Canvas'
-import { HelpDialog, InfoDialog, NewDialog, SettingsDialog } from './ui/Dialogs'
+import { HelpDialog, InfoDialog, LegendDialog, NewDialog, SettingsDialog } from './ui/Dialogs'
 import { Editor, GroupEditor } from './ui/Editor'
+import { refOf, withRefs } from './refs'
+import { typeFor } from './legend'
+import { ReviewImportDialog, StudioComments, type About } from './ui/Comments'
+import { Dock } from './ui/Dock'
+import { ReviewExportDialog } from './ui/Review'
+import { allComments, applyImport, totalOpen, type Target } from './comments'
+import { BackupsDialog } from './ui/Backups'
 import { Explorer } from './ui/Explorer'
 import { Icon } from './ui/icons'
 import { ContextMenu, KitProvider, Menu, plural, printHtml, today, useKit, useWide, type MenuItem } from './ui/kit'
@@ -36,11 +43,13 @@ import type { SavedConnection } from './storage/github'
 import { supportsLocalFolders, recentFolders, type RecentFolder } from './storage/local'
 import { savedConnections } from './storage/github'
 
-type Tab = 'matrix' | 'records' | 'versions' | 'details' | 'problems' | 'json'
+type Tab = 'matrix' | 'records' | 'versions' | 'details' | 'comments' | 'problems' | 'json'
 type Dlg =
   | { kind: 'new'; folder?: string; group?: string }
   | { kind: 'move'; path: string }
   | { kind: 'import'; file?: File; text?: string }
+  | { kind: 'comments'; file?: File; text?: string }
+  | { kind: 'review-export' }
   | { kind: 'export' }
   | { kind: 'github'; prefill?: SavedConnection }
   | { kind: 'setup'; tab?: 'roles' | 'lanes' }
@@ -48,6 +57,8 @@ type Dlg =
   | { kind: 'overview'; tab?: 'who' | 'records' | 'processes'; initial?: Viewer }
   | { kind: 'settings'; section?: 'checks' }
   | { kind: 'info' }
+  | { kind: 'legend' }
+  | { kind: 'backups' }
   | { kind: 'help' }
   | { kind: 'palette' }
 
@@ -61,7 +72,7 @@ const importable = (text: string) => {
   }
 }
 
-const TABS: [Tab, string][] = [['matrix', 'RACI'], ['records', 'Records'], ['versions', 'Versions'], ['details', 'Details'], ['problems', 'Problems'], ['json', 'JSON']]
+const TABS: [Tab, string][] = [['matrix', 'RACI'], ['records', 'Records'], ['versions', 'Versions'], ['details', 'Details'], ['problems', 'Problems'], ['json', 'JSON'], ['comments', 'Comments']]
 
 /** True while the person is typing in a field, so single-key shortcuts must stay out of the way. */
 const typing = (t: EventTarget | null) => {
@@ -98,10 +109,16 @@ function Shell() {
   const [compareN, setCompareN] = useState<number>()
   const closeMenu = useCallback(() => setMenu(null), [])
 
-  const file = s.file
+  // keys are shown even before anything has been changed (and so saved)
+  const file = useMemo(() => withRefs(s.file), [s.file])
   const issues = useMemo<Issue[]>(() => (s.open ? validate(file, settings.rules, s.lookup) : []), [s.open, file, settings.rules, s.lookup])
   const cat = useMemo(() => ({ catalog: s.catalog, ready: s.catalogReady, ensure: () => s.ensureCatalog(), open: (path: string) => void s.openPath(path) }), [s.catalog, s.catalogReady, s.ensureCatalog, s.openPath])
   const processNames = useMemo(() => new Map([...s.catalog.byId].map(([id, e]) => [id, e.file?.name ?? id])), [s.catalog])
+  /** A step that stands for another process opens it. The catalog knows where every process is kept. */
+  const openLinked = useCallback((id: string) => {
+    const hit = s.catalog.byId.get(id)
+    if (hit) void s.openPath(hit.path)
+  }, [s.catalog, s.openPath])
   const issuesByStep = useMemo(() => byStep(issues), [issues])
   const roleNames = useMemo(() => new Map(file.roles.map((r) => [r.id, r.name])), [file.roles])
   const focusRoles = useMemo(() => (viewer ? processRoleIds(file, s.workspace, viewer) : undefined), [viewer, file, s.workspace])
@@ -161,24 +178,22 @@ function Shell() {
   }, [pendingStep, s.path, file])
 
   const showPanel = useCallback((next: Tab) => {
+    // beside the side panel the comments have a panel of their own
+    if (next === 'comments' && wide) return set({ comments: true })
     setTab(next)
     if (!settings.panel) set({ panel: true })
-  }, [settings.panel, set])
+  }, [settings.panel, set, wide])
 
   // ---- editing actions ----
 
   const select = (sel: Selection) => {
     setSelection(sel)
     setGroup([])
-    if (sel) showPanel('details')
-    else setTab((t) => (t === 'details' ? 'matrix' : t))
   }
   /** The steps picked with a box or with Shift/Ctrl-click. One step is an ordinary selection; none clears it. */
   const pickGroup = (ids: string[]) => {
     setGroup(ids.length >= 2 ? ids : [])
     setSelection(ids.length ? { kind: 'step', id: ids[ids.length - 1] } : null)
-    if (ids.length) showPanel('details')
-    else setTab((t) => (t === 'details' ? 'matrix' : t))
   }
   const toggleStep = (id: string) => {
     const now = group.length >= 2 ? group : selectedStep ? [selectedStep] : []
@@ -191,7 +206,44 @@ function Shell() {
     setSelection(null)
     setGroup([])
   }
-  const moveMany = (moves: { id: string; at: Point }[]) => s.edit((f) => moveSteps(f, moves))
+  const moveMany = (moves: { id: string; at: Point }[]) => s.edit((f) => carryBends(f, moveSteps(f, moves)))
+  /** Draws a frame round the steps and names it next. */
+  const makeGroup = (ids: string[], color?: string) => {
+    const made = groupSteps(s.getFile(), ids, { color })
+    if (!made) return void kit.toast('Select the steps to group first: Shift+drag a box round them.', 'info')
+    s.edit(() => made.file)
+    select({ kind: 'step', id: made.id })
+    showPanel('details')
+    askName({ kind: 'step', id: made.id })
+  }
+  const membersOf = (id: string) => s.getFile().nodes.filter((n) => n.metadata?.group === id).map((n) => n.id)
+
+  /** A legend entry dropped on the canvas or a step, or clicked. */
+  const applyLegend = (index: number, at?: Point, over?: string) => {
+    const f = s.getFile()
+    const item = f.legend?.[index]
+    if (!item) return
+    const chosen = group.length >= 2 ? group : selectedStep ? [selectedStep] : []
+    const dropped = over && !membersOf(over).length ? (chosen.includes(over) ? chosen : [over]) : []
+    const on = at ? dropped : chosen
+    if (item.shape === 'group' && on.length) return makeGroup(on, item.color)
+    if (on.length) return void s.edit((x) => setLook(x, on, { shape: item.shape, color: item.color ?? null, entry: item.id }))
+    const place = at ?? canvas.current?.middle() ?? { x: 0, y: 0 }
+    const band = bandAt(layout(f), place.y + NODE_H / 2)
+    const made = addStep(f, { type: item.shape === 'group' ? 'task' : typeFor(item.shape), lane: band?.id })
+    let next = moveStep(made.file, made.id, place)
+    let id = made.id
+    if (item.shape === 'group') {
+      const framed = groupSteps(next, [id], { color: item.color })!
+      next = framed.file
+      id = framed.id
+    } else next = setLook(next, [id], { shape: item.shape, color: item.color ?? null, entry: item.id })
+    s.edit(() => next)
+    select({ kind: 'step', id })
+    showPanel('details')
+    askName({ kind: 'step', id })
+  }
+
   const askName = (sel: NonNullable<Selection>) => setFocusReq(`${sel.kind}:${sel.id}`)
   const backToDiagram = (sel: NonNullable<Selection>) => {
     if (sel.kind === 'step') canvas.current?.focusStep(sel.id)
@@ -333,6 +385,7 @@ function Shell() {
           { label: `Copy ${plural(group.length, 'step')}`, hint: 'Ctrl+C', onSelect: () => void copyNow(group) },
           { label: `Cut ${plural(group.length, 'step')}`, hint: 'Ctrl+X', onSelect: () => cutNow(group) },
           'sep',
+          { label: 'Group them', hint: 'Ctrl+G', onSelect: () => makeGroup(group) },
           { label: 'Deselect', onSelect: () => select(null) },
           { label: `Delete ${plural(group.length, 'step')}`, icon: 'trash', hint: 'Del', danger: true, onSelect: removeGroup },
         ]
@@ -347,6 +400,9 @@ function Shell() {
           { label: 'Duplicate', icon: 'copy', hint: 'Ctrl+D', onSelect: () => duplicate(step.id) },
           { label: 'Copy', hint: 'Ctrl+C', onSelect: () => void copyNow([step.id]) },
           { label: 'Cut', hint: 'Ctrl+X', onSelect: () => cutNow([step.id]) },
+          ...(step.metadata?.kind === 'group'
+            ? [{ label: 'Select its steps', onSelect: () => pickGroup(membersOf(step.id)) } as MenuItem, { label: 'Ungroup', hint: 'Ctrl+Shift+G', onSelect: () => edit((x) => ungroup(x, step.id)) } as MenuItem]
+            : [{ label: 'Group', hint: 'Ctrl+G', onSelect: () => makeGroup([step.id]) } as MenuItem]),
           'sep',
           { header: 'Change type' },
           ...STEP_TYPES.map((t): MenuItem => ({ label: typeName[t], checked: step.type === t, onSelect: () => edit((x) => setStepType(x, step.id, t)) })),
@@ -372,6 +428,7 @@ function Shell() {
         { header: `${name(link.source)} → ${name(link.target)}` },
         { label: 'Edit the label', icon: 'edit', hint: 'Enter', onSelect: () => (showPanel('details'), askName(sel)) },
         { label: 'Reverse the direction', icon: 'swap', onSelect: () => edit((x) => reverseLink(x, link.id)) },
+        { label: 'Trace this line automatically', disabled: !link.metadata?.via, onSelect: () => edit((x) => setVia(x, link.id, undefined)) },
         'sep',
         { label: 'Delete the link', icon: 'trash', hint: 'Del', danger: true, onSelect: () => remove(sel) },
       ]
@@ -380,10 +437,10 @@ function Shell() {
       items = [
         { label: 'Add a task here', icon: 'plus', onSelect: () => create(undefined, target.at) },
         { label: 'Add a decision here', icon: 'plus', onSelect: () => create(undefined, target.at, 'decision') },
+        { label: 'Add a document here', icon: 'doc', onSelect: () => create(undefined, target.at, 'document') },
+        { label: 'Add a process here', icon: 'plus', onSelect: () => create(undefined, target.at, 'process') },
         { label: 'Add a start here', icon: 'plus', onSelect: () => create(undefined, target.at, 'start') },
         { label: 'Add an end here', icon: 'plus', onSelect: () => create(undefined, target.at, 'end') },
-        { label: 'Add a document here', icon: 'plus', onSelect: () => create(undefined, target.at, 'document') },
-        { label: 'Add a process here', icon: 'plus', onSelect: () => create(undefined, target.at, 'process') },
         'sep',
         { label: clip ? `Paste ${plural(clip.nodes.length, 'step')}` : 'Paste', icon: 'copy', hint: 'Ctrl+V', disabled: !clip, onSelect: () => pasteNow() },
         { label: 'Tidy the layout', icon: 'sparkles', onSelect: doTidy },
@@ -394,7 +451,8 @@ function Shell() {
   }
 
   const doTidy = () => {
-    s.edit(tidy)
+    // Tidy traces every line afresh, hand-shaped ones too
+    s.edit((f) => straightenAll(tidyUp(f)))
     setTimeout(() => canvas.current?.fit(), 60)
   }
 
@@ -446,6 +504,10 @@ function Shell() {
   const commands: Command[] = [
     { id: 'new', label: 'New process…', icon: 'plus', words: 'create blank template', run: () => setDialog({ kind: 'new' }) },
     { id: 'import', label: 'Import…', icon: 'upload', words: 'open paste csv markdown mermaid json excel visio vsdx drawing', run: () => setDialog({ kind: 'import' }) },
+    { id: 'backups', label: 'Backups and older copies…', icon: 'undo', disabled: !open || !s.path, words: 'daily automatic restore revert older previous copy undo', run: () => setDialog({ kind: 'backups' }) },
+    { id: 'review-export', label: 'Export for review…', icon: 'comment', words: 'send reviewer feedback share copy comments', run: () => setDialog({ kind: 'review-export' }) },
+    { id: 'comments-import', label: 'Import comments…', icon: 'comment', words: 'review reviewer feedback returned', run: () => setDialog({ kind: 'comments' }) },
+    { id: 'tab-comments', label: 'Show comments', icon: 'comment', disabled: !open, words: 'review feedback', run: () => showPanel('comments') },
     { id: 'sample', label: 'Open the sample process', icon: 'sparkles', words: 'example demo invoice', run: () => void openSample() },
     { id: 'save', label: 'Save', hint: 'Ctrl S', icon: 'save', disabled: !open, words: 'commit', run: () => void s.save() },
     { id: 'saveas', label: 'Save as…', hint: 'Ctrl Shift S', icon: 'save', disabled: !open, words: 'rename copy', run: () => void s.saveAs() },
@@ -460,9 +522,12 @@ function Shell() {
     { id: 'add-decision', label: 'Add a decision', icon: 'plus', disabled: !open, words: 'step branch yes no', run: () => addAfter(undefined, 'decision') },
     { id: 'add-start', label: 'Add a start', icon: 'plus', disabled: !open, run: () => addAfter(undefined, 'start') },
     { id: 'add-end', label: 'Add an end', icon: 'plus', disabled: !open, run: () => addAfter(undefined, 'end') },
-    { id: 'add-document', label: 'Add a document', icon: 'plus', disabled: !open, words: 'record file page paper form', run: () => addAfter(undefined, 'document') },
+    { id: 'add-document', label: 'Add a document', icon: 'doc', disabled: !open, words: 'record register file page paper form policy template', run: () => addAfter(undefined, 'document') },
     { id: 'add-process', label: 'Add a process step', icon: 'plus', disabled: !open, words: 'subprocess sub-process another linked', run: () => addAfter(undefined, 'process') },
+    { id: 'group', label: 'Group the selected steps', hint: 'Ctrl G', disabled: !open || !picked().length, words: 'frame box around', run: () => makeGroup(picked()) },
+    { id: 'legend', label: 'Edit the legend…', icon: 'palette', disabled: !open, words: 'key colours shapes styles default', run: () => setDialog({ kind: 'legend' }) },
     { id: 'tidy', label: 'Tidy the layout', icon: 'sparkles', disabled: !open, words: 'arrange organise clean', run: doTidy },
+    { id: 'relayout', label: 'Lay the diagram out again from scratch', icon: 'sparkles', disabled: !open, words: 'arrange columns auto layout', run: () => s.edit(tidy) },
     { id: 'fit', label: 'Fit the diagram in the window', hint: 'F', icon: 'fit', disabled: !open, words: 'zoom', run: () => canvas.current?.fit() },
     { id: 'roles', label: 'Roles…', icon: 'users', disabled: !open, words: 'people columns', run: () => setDialog({ kind: 'setup', tab: 'roles' }) },
     { id: 'people', label: 'People and shared roles…', icon: 'person', words: 'team contact email phone icon workspace who fills role', run: () => setDialog({ kind: 'people' }) },
@@ -524,6 +589,13 @@ function Shell() {
       return
     }
     if (typing(e.target) || e.altKey) return
+    if (mod && k === 'g' && open) {
+      e.preventDefault()
+      const frame = s.getFile().nodes.find((n) => n.id === selectedStep && n.metadata?.kind === 'group')
+      if (!e.shiftKey) makeGroup(picked())
+      else if (frame) edit((x) => ungroup(x, frame.id))
+      return
+    }
     if (mod && k === 'd' && selectedStep) {
       e.preventDefault()
       if (group.length >= 2) duplicateGroup(group)
@@ -567,7 +639,7 @@ function Shell() {
   const dropped = useRef((_: File[]) => {})
   dropped.current = (files) => {
     if (document.querySelector('dialog[open]')) return
-    setDialog({ kind: 'import', file: files[0] })
+    setDialog({ kind: /\.comments\.json$/i.test(files[0].name) ? 'comments' : 'import', file: files[0] })
     if (files.length > 1) kit.toast('Only the first file was opened. Drop the others one at a time.', 'info')
   }
   useEffect(() => {
@@ -632,6 +704,7 @@ function Shell() {
         { label: 'Import…', icon: 'upload', onSelect: () => setDialog({ kind: 'import' }) },
         { label: 'Export…', icon: 'download', disabled: !open, onSelect: () => setDialog({ kind: 'export' }) },
         { label: 'Add a decision', icon: 'plus', disabled: !open, onSelect: () => addAfter(undefined, 'decision') },
+        { label: 'Add a document', icon: 'doc', disabled: !open, onSelect: () => addAfter(undefined, 'document') },
         { label: 'Fit the diagram in the window', icon: 'fit', disabled: !open, onSelect: () => canvas.current?.fit() },
         { label: 'Tidy the layout', icon: 'sparkles', disabled: !open, onSelect: doTidy },
         { label: 'Roles and lanes…', icon: 'users', disabled: !open, onSelect: () => setDialog({ kind: 'setup' }) },
@@ -645,6 +718,9 @@ function Shell() {
     { label: 'Save as…', icon: 'save', hint: 'Ctrl+Shift+S', disabled: !open, onSelect: () => void s.saveAs() },
     { label: 'Discard changes since the last save', icon: 'undo', disabled: !open || s.isNew || !s.dirty, onSelect: () => void s.revert() },
     { label: 'All processes…', icon: 'matrix', onSelect: () => openOverview() },
+    { label: 'Backups and older copies…', icon: 'undo', disabled: !open || !s.path, onSelect: () => setDialog({ kind: 'backups' }) },
+    { label: 'Export for review…', icon: 'comment', onSelect: () => setDialog({ kind: 'review-export' }) },
+    { label: 'Import comments…', icon: 'comment', onSelect: () => setDialog({ kind: 'comments' }) },
     { label: 'About this process…', icon: 'file', disabled: !open, onSelect: () => setDialog({ kind: 'info' }) },
     { label: 'Close this process', icon: 'close', disabled: !open, onSelect: () => void s.closeDoc() },
     'sep',
@@ -655,11 +731,10 @@ function Shell() {
   const addItems: MenuItem[] = [
     { label: 'Task', icon: 'plus', hint: 'N', onSelect: () => addAfter() },
     { label: 'Decision', icon: 'plus', onSelect: () => addAfter(undefined, 'decision') },
+    { label: 'Document', icon: 'doc', onSelect: () => addAfter(undefined, 'document') },
+    { label: 'Process', icon: 'plus', onSelect: () => addAfter(undefined, 'process') },
     { label: 'Start', icon: 'plus', onSelect: () => addAfter(undefined, 'start') },
     { label: 'End', icon: 'plus', onSelect: () => addAfter(undefined, 'end') },
-    'sep',
-    { label: 'Document', icon: 'plus', onSelect: () => addAfter(undefined, 'document') },
-    { label: 'Process', icon: 'plus', onSelect: () => addAfter(undefined, 'process') },
   ]
 
   /** The all-processes view, starting from whoever is in view here. */
@@ -680,24 +755,111 @@ function Shell() {
   }
 
   const problemCount = issues.length
-  const status = statusText(s, settings.autosave)
-  const startResize = (e: React.PointerEvent) => {
-    e.preventDefault()
-    const move = (ev: PointerEvent) => set({ panelWidth: Math.round(Math.max(320, Math.min(760, window.innerWidth - ev.clientX))) })
-    const up = () => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', up)
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', up)
-  }
+  const commentCount = useMemo(() => totalOpen(file), [file])
 
+  // ---- suggested versions: at natural moments a note offers to publish one ----
+  const [nudge, setNudge] = useState<{ path: string; text: string } | null>(null)
+  const suggest = (text: string) => s.path && versions.canPublish && setNudge({ path: s.path, text })
+  const openBefore = useRef<{ path?: string; open: number }>({ open: 0 })
+  useEffect(() => {
+    const was = openBefore.current
+    openBefore.current = { path: s.path, open: commentCount }
+    if (was.path === s.path && was.open > 0 && commentCount === 0 && allComments(file).some((c) => c.comment.resolved)) suggest('All comments are resolved. Publish a version to mark that?')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.path, commentCount])
+
+  // every process in the workspace, so comments can be read and answered across all of them
+  const [others, setOthers] = useState<{ path: string; file: ProcessFile }[]>([])
+  useEffect(() => {
+    let live = true
+    void s.listProcesses().then((list) => live && setOthers(list))
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.entries, s.savedAt, s.adapter])
+  const procs = useMemo(() => {
+    if (!s.open || !s.path) return others
+    // the open process counts as it is now, unsaved edits included
+    return others.some((o) => o.path === s.path) ? others.map((o) => (o.path === s.path ? { path: o.path, file } : o)) : [...others, { path: s.path, file }]
+  }, [others, file, s.open, s.path])
+  const [pendingSel, setPendingSel] = useState<NonNullable<Selection>>()
+  const openProcess = useCallback(async (id: string, sel?: NonNullable<Selection>) => {
+    const hit = procs.find((p) => p.file.id === id)
+    if (!hit) return
+    if (hit.path !== s.path) await s.openPath(hit.path)
+    setPendingSel(sel)
+  }, [procs, s])
+  useEffect(() => {
+    if (!pendingSel) return
+    const here = pendingSel.kind === 'step' ? file.nodes.some((n) => n.id === pendingSel.id) : file.edges.some((e) => e.id === pendingSel.id)
+    if (!here) return
+    setSelection(pendingSel)
+    // on the RACI or Records tab the pick is for commenting on that, so stay there
+    setTab((t) => (t === 'records' || t === 'matrix' ? t : 'details'))
+    if (pendingSel.kind === 'step') setTimeout(() => canvas.current?.reveal(pendingSel.id), 120)
+    setPendingSel(undefined)
+  }, [pendingSel, file])
+
+  // ---- comments: what is being commented on, and a panel for them ----
+  const curIdx = procs.findIndex((p) => p.path === s.path)
+  const cStep = selection?.kind === 'step' ? file.nodes.find((n) => n.id === selection.id) : undefined
+  const cLink = selection?.kind === 'link' ? file.edges.find((e) => e.id === selection.id) : undefined
+  const cAbout: About = cStep && tab === 'matrix' && !['start', 'end', 'document'].includes(cStep.type) ? 'raci' : cStep && tab === 'records' && cStep.type === 'document' ? 'record' : undefined
+  const cTarget: Target = cStep ? { kind: 'step', id: cStep.id } : cLink ? { kind: 'link', id: cLink.id } : { kind: 'process' }
+  const stepOf = (f: { nodes: { id: string; label: string }[] }, id: string) => f.nodes.find((n) => n.id === id)?.label || id
+  const cLabel = cStep ? `“${cStep.label || 'Untitled step'}”${cAbout === 'raci' ? ' (RACI)' : cAbout === 'record' ? ' (record)' : ''}` : cLink ? `the link ${stepOf(file, cLink.source)} → ${stepOf(file, cLink.target)}` : 'the whole process'
+  const commentsOpen = settings.comments ?? window.innerWidth >= 1500
+  const patchAt = (i: number, fn: (f: typeof file) => typeof file) => {
+    const hit = procs[i]
+    if (!hit) return
+    if (hit.path === s.path) edit(fn)
+    else void s.patchProcess(hit.path, fn, 'Update comments')
+  }
+  const goComment = (i: number, t: Target, a: About) => {
+    const hit = procs[i]
+    if (!hit) return
+    setTab(a === 'raci' ? 'matrix' : a === 'record' ? 'records' : 'details')
+    if (!settings.panel) set({ panel: true })
+    if (t.kind === 'process') {
+      if (hit.path !== s.path) void s.openPath(hit.path)
+      else setSelection(null)
+      return
+    }
+    void openProcess(hit.file.id, { kind: t.kind, id: t.id })
+  }
+  // when the window widens the comments move out to their own panel
+  useEffect(() => { if (wide && tab === 'comments') setTab('matrix') }, [wide, tab])
+  // the side panel grows to fit its table, but never past leaving the diagram some room
+  useEffect(() => {
+    if (!wide || !s.open) return
+    const want = tab === 'records' ? 760 : tab === 'matrix' ? Math.min(760, Math.max(460, 220 + file.roles.length * 72)) : 0
+    if (!want) return
+    const room = window.innerWidth - (explorer ? settings.explorerWidth : 34) - (commentsOpen ? settings.commentsWidth : 34) - 340
+    const target = Math.min(want, Math.max(400, room))
+    if (settings.panelWidth < target) set({ panelWidth: target })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab])
+  const status = statusText(s, settings.autosave)
+  const picked_ref = (() => {
+    const step = selection?.kind === 'step' ? file.nodes.find((n) => n.id === selection.id) : undefined
+    if (step) return { key: refOf(file, step), name: step.label || 'Untitled step' }
+    const link = selection?.kind === 'link' ? file.edges.find((e) => e.id === selection.id) : undefined
+    if (!link) return undefined
+    const end = (id: string) => file.nodes.find((n) => n.id === id)
+    return { key: refOf(file, link), name: `${refOf(file, end(link.source) ?? {})} → ${refOf(file, end(link.target) ?? {})}${link.label ? `, ${link.label}` : ''}` }
+  })()
   const panel = (
-    <section className="panel" aria-label="Side panel" style={wide ? { width: settings.panelWidth } : undefined}>
+    <section className="panel" aria-label="Side panel">
+      {picked_ref && (
+        <div className="ref-bar">
+          <button type="button" title="Copy this key" onClick={() => void navigator.clipboard.writeText(picked_ref.key).then(() => kit.toast(`Copied ${picked_ref.key}`, 'success'))}>{picked_ref.key}</button>
+          <span title={picked_ref.name}>{picked_ref.name}</span>
+        </div>
+      )}
       <div className="tabs" role="tablist" aria-label="Side panel">
-        {TABS.map(([id, label]) => (
+        {TABS.filter(([id]) => !wide || id !== 'comments').map(([id, label]) => (
           <button key={id} role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls="panel-body" onClick={() => setTab(id)}>
             {label}
+            {id === 'comments' && commentCount > 0 && <span className="count bad">{commentCount}</span>}
             {id === 'problems' && <span className={`count${problemCount ? ' bad' : ''}`}>{problemCount}</span>}
           </button>
         ))}
@@ -757,6 +919,7 @@ function Shell() {
             onPick={(id) => select({ kind: 'step', id })}
             onDelete={removeGroup}
             onClear={() => select(null)}
+            onGroupThem={() => makeGroup(group)}
           />
         )}
         {tab === 'details' && group.length < 2 && (
@@ -774,8 +937,10 @@ function Shell() {
             onAddAfter={(id) => addAfter(id)}
             onSetup={() => setDialog({ kind: 'setup', tab: 'roles' })}
             cat={cat}
+            onSelectMembers={(id) => pickGroup(membersOf(id))}
           />
         )}
+        {tab === 'comments' && <StudioComments procs={procs} at={curIdx} target={cTarget} about={cAbout} label={cLabel} picked={!!selection} onClearPick={() => select(null)} onPatch={patchAt} onGo={goComment} onImport={() => setDialog({ kind: 'comments' })} />}
         {tab === 'problems' && (
           <Problems
             issues={issues}
@@ -791,6 +956,22 @@ function Shell() {
         {tab === 'json' && <JsonPanel file={file} path={s.path} onApply={(next) => edit(() => next)} />}
       </div>
     </section>
+  )
+
+  const explorerEl = (
+    <Explorer
+      s={s}
+      showImportable={settings.showImportable}
+      rules={settings.rules}
+      onNew={(folder, group) => setDialog({ kind: 'new', folder, group })}
+      view={settings.explorerView}
+      onView={(explorerView) => set({ explorerView })}
+      onOverview={() => openOverview()}
+      onMoveToGroup={(path) => setDialog({ kind: 'move', path })}
+      onImport={() => setDialog({ kind: 'import' })}
+      onGitHub={(prefill) => setDialog({ kind: 'github', prefill })}
+      onClose={wide ? undefined : () => setOverlay(false)}
+    />
   )
 
   return (
@@ -823,7 +1004,7 @@ function Shell() {
                 </button>
               )}
             </>
-          ) : <span className="doc-title plain">Process RACI Studio</span>}
+          ) : <span className="doc-title plain">Props Studio</span>}
         </div>
         <span className="spacer" />
         {open && (
@@ -832,7 +1013,7 @@ function Shell() {
             <button className="icon-btn" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" disabled={!s.canRedo} onClick={s.redo}><Icon name="redo" /></button>
             <span className="sep" />
             <Menu label="Add a step" icon="plus" text="Add step" items={addItems} className="btn hide-narrow" caret />
-            <button className="btn hide-narrow lbl-2nd" onClick={doTidy} title="Tidy: lay the diagram out again"><Icon name="sparkles" size={16} /><span className="lbl">Tidy</span></button>
+            <button className="btn hide-narrow lbl-2nd" onClick={doTidy} title="Tidy: line the blocks up, space them and retrace the lines"><Icon name="sparkles" size={16} /><span className="lbl">Tidy</span></button>
             <button className="icon-btn hide-narrow" aria-label="Fit the diagram in the window" title="Fit to window (F)" onClick={() => canvas.current?.fit()}><Icon name="fit" /></button>
             <button
               className={`btn hide-narrow changes-btn${showChanges ? ` on ${versions.status.state === 'draft' ? 'wip' : 'published'}` : ''}`}
@@ -851,7 +1032,7 @@ function Shell() {
             <button className="btn hide-narrow lbl-2nd" onClick={() => setDialog({ kind: 'people' })} title="People and shared roles"><Icon name="person" size={16} /><span className="lbl">People</span></button>
             <button className="btn hide-narrow lbl-2nd" onClick={() => setDialog({ kind: 'import' })} title="Import a table, a Mermaid diagram, a Visio drawing or a process file"><Icon name="upload" size={16} /><span className="lbl">Import</span></button>
             <button className="btn hide-narrow lbl-2nd" onClick={() => setDialog({ kind: 'export' })} title="Export a picture, a table, a board file or the process"><Icon name="download" size={16} /><span className="lbl">Export</span></button>
-            <button className="btn primary" disabled={s.readOnly || (!s.dirty && !s.isNew)} onClick={() => void s.save()} title="Save (Ctrl+S)"><Icon name="save" size={16} /><span>{s.adapter?.autosave ? 'Save' : 'Commit'}</span></button>
+            <button className="btn primary" disabled={s.readOnly || (!s.dirty && !s.isNew)} onClick={() => void s.save()} title={!s.dirty && !s.isNew && s.adapter?.autosave ? 'Everything is saved: changes are written as you make them' : 'Save (Ctrl+S)'}><Icon name="save" size={16} /><span>{s.adapter?.autosave ? 'Save' : 'Commit'}</span></button>
           </>
         )}
         {!open && (
@@ -866,21 +1047,15 @@ function Shell() {
 
       <div className="body">
         {explorer && !wide && <div className="scrim" onClick={() => setOverlay(false)} />}
-        {explorer && (
-          <Explorer
-            s={s}
-            showImportable={settings.showImportable}
-            rules={settings.rules}
-            onNew={(folder, group) => setDialog({ kind: 'new', folder, group })}
-            view={settings.explorerView}
-            onView={(explorerView) => set({ explorerView })}
-            onOverview={() => openOverview()}
-            onMoveToGroup={(path) => setDialog({ kind: 'move', path })}
-            onImport={() => setDialog({ kind: 'import' })}
-            onGitHub={(prefill) => setDialog({ kind: 'github', prefill })}
-            onClose={wide ? undefined : () => setOverlay(false)}
-          />
-        )}
+        {wide
+          ? (
+            <Dock title="Files" side="left" open={explorer} onToggle={toggleFiles} width={settings.explorerWidth} onWidth={(n) => set({ explorerWidth: n })}>
+              <div className="files-dock">
+                {explorerEl}
+              </div>
+            </Dock>
+          )
+          : explorer && explorerEl}
         <main className="work">
           {open ? (
             <>
@@ -903,11 +1078,16 @@ function Shell() {
                   onGroup={pickGroup}
                   onMove={(id, at) => s.edit((f) => moveStep(f, id, at))}
                   onMoveMany={moveMany}
+                  onLegend={applyLegend}
+                  onEditLegend={() => setDialog({ kind: 'legend' })}
+                  onReshape={(id, via) => edit((x) => setVia(x, id, via))}
+                  onRewire={(id, end, step) => edit((x) => moveEnd(x, id, end, step))}
                   onContext={openMenu}
                   onConnect={connect}
                   onCreate={create}
                   onAddAfter={(id) => addAfter(id)}
                   onEditRequest={(sel) => (setSelection(sel), showPanel('details'), askName(sel))}
+                  onOpenProcess={openLinked}
                 />
                 {changes && <ChangesBar changes={changes} className="on-canvas" onHide={() => setShowChanges(false)} />}
                 {viewer && (
@@ -924,11 +1104,16 @@ function Shell() {
                 )}
                 {!wide && <button className="fab" aria-label="Add a step" onClick={() => addAfter()}><Icon name="plus" size={22} /></button>}
               </div>
-              {panelOn && wide && <div className="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel" tabIndex={0} onPointerDown={startResize} onKeyDown={(e) => {
-                if (e.key === 'ArrowLeft') set({ panelWidth: Math.min(760, settings.panelWidth + 24) })
-                if (e.key === 'ArrowRight') set({ panelWidth: Math.max(320, settings.panelWidth - 24) })
-              }} />}
-              {panelOn && panel}
+              {wide
+                ? (
+                  <>
+                    <Dock title="Details" side="right" open={panelOn} onToggle={() => set({ panel: !panelOn })} width={settings.panelWidth} onWidth={(n) => set({ panelWidth: n })}>{panel}</Dock>
+                    <Dock title="Comments" side="right" open={commentsOpen} onToggle={() => set({ comments: !commentsOpen })} width={settings.commentsWidth} onWidth={(n) => set({ commentsWidth: n })} badge={commentCount}>
+                      <StudioComments procs={procs} at={curIdx} target={cTarget} about={cAbout} label={cLabel} picked={!!selection} onClearPick={() => select(null)} onPatch={patchAt} onGo={goComment} onImport={() => setDialog({ kind: 'comments' })} />
+                    </Dock>
+                  </>
+                )
+                : panelOn && panel}
             </>
           ) : (
             <Welcome
@@ -974,12 +1159,23 @@ function Shell() {
           open={open ? file : undefined}
           file={dialog.file}
           text={dialog.text}
+          onReview={(text) => setDialog({ kind: 'comments', text })}
           onNew={(f, hint) => s.adopt(f, hint)}
           onMerge={(next) => edit(() => next)}
           onClose={() => setDialog(null)}
         />
       )}
-      {dialog?.kind === 'export' && <ExportDialog file={file} path={s.path} notes={exportable} onClose={() => setDialog(null)} />}
+      {dialog?.kind === 'review-export' && <ReviewExportDialog load={s.listProcesses} current={s.path} onClose={() => setDialog(null)} />}
+      {dialog?.kind === 'comments' && (
+        <ReviewImportDialog
+          file={dialog.file}
+          text={dialog.text}
+          load={s.listProcesses}
+          apply={(path, items) => (path === s.path && suggest('Review comments imported. Publish a version to mark what was reviewed?'), s.patchProcess(path, (f) => applyImport(f, items), 'Add review comments'))}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'export' && <ExportDialog file={file} path={s.path} notes={exportable} all={procs.map((p) => p.file)} onSigned={() => suggest('Sent for signature. Publish a version to mark what was sent?')} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'github' && <GitHubDialog prefill={dialog.prefill} onConnect={s.connectGitHub} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'setup' && <SetupDialog file={file} tab={dialog.tab} onEdit={edit} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'people' && (
@@ -1011,6 +1207,15 @@ function Shell() {
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.kind === 'backups' && s.adapter && s.path && <BackupsDialog store={s.adapter} path={s.path} file={file} entries={s.entries} readOnly={s.readOnly} onRestore={(older) => edit(() => older)} onClose={() => setDialog(null)} />}
+      {nudge && nudge.path === s.path && versions.canPublish && (
+        <div className="nudge" role="status">
+          <span>{nudge.text}</span>
+          <button className="btn small primary" onClick={() => (setNudge(null), void versions.publish())}>Publish…</button>
+          <button className="btn small" onClick={() => setNudge(null)}>Not now</button>
+        </div>
+      )}
+      {dialog?.kind === 'legend' && <LegendDialog file={file} onEdit={edit} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'help' && <HelpDialog onClose={() => setDialog(null)} onSample={() => (setDialog(null), void openSample())} />}
       {dialog?.kind === 'palette' && (
         <Palette
@@ -1044,7 +1249,7 @@ function Welcome(props: {
   return (
     <div className="welcome">
       <div className="welcome-card">
-        <h1>Process RACI Studio</h1>
+        <h1>Props Studio</h1>
         <p className="lead">Draw a process as swimlanes, say who is Responsible, Accountable, Consulted and Informed for each step, and keep it all in one plain file.</p>
         {props.loading
           ? <p className="hint">Opening your files…</p>

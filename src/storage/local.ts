@@ -103,6 +103,51 @@ export class LocalDirectoryAdapter implements StorageAdapter {
     return out.sort(byPath)
   }
 
+  /** The names of the files directly inside one folder of the root (none when there is no such folder). */
+  async filesIn(folder: string): Promise<string[]> {
+    try {
+      const out: string[] = []
+      for await (const [name, h] of (await this.dir(folder, false)).entries()) if (h.kind === 'file') out.push(name)
+      return out
+    } catch (e) {
+      if (isMissing(e)) return []
+      throw e
+    }
+  }
+
+  /** Every file in the folder as bytes, for bringing in a folder of Microsoft files. */
+  async readAll(): Promise<Map<string, { bytes: Uint8Array; modified: number }>> {
+    const out = new Map<string, { bytes: Uint8Array; modified: number }>()
+    let total = 0
+    const walk = async (dir: DirHandle, prefix: string, depth: number) => {
+      for await (const [name, h] of dir.entries()) {
+        if (h.kind === 'directory') {
+          if (depth < MAX_DEPTH && !name.startsWith('.') && !SKIP.has(name)) await walk(h as DirHandle, `${prefix}${name}/`, depth + 1)
+          continue
+        }
+        const f = await (h as FileHandle).getFile()
+        total += f.size
+        if (out.size >= MAX_FILES || total > 500_000_000) throw new StorageError('other', 'That folder is too big to import here.')
+        out.set(prefix + name, { bytes: new Uint8Array(await f.arrayBuffer()), modified: f.lastModified })
+      }
+    }
+    await walk(this.root, '', 0)
+    return out
+  }
+
+  async writeBytes(path: string, data: Uint8Array | string): Promise<void> {
+    const p = normalizePath(path)
+    const fh = await (await this.dir(dirname(p), true)).getFileHandle(basename(p), { create: true })
+    const w = await fh.createWritable()
+    await w.write(data as string)
+    await w.close()
+  }
+
+  async isEmpty(): Promise<boolean> {
+    for await (const [name] of this.root.entries()) if (!name.startsWith('.') && name.toLowerCase() !== 'desktop.ini') return false
+    return true
+  }
+
   async read(path: string): Promise<ReadResult> {
     const p = normalizePath(path)
     try {

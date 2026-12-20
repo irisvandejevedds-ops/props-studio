@@ -1,7 +1,8 @@
 // The list of formats the app can read and write, and how to tell them apart.
 import { checkProcess, parseProcess, serialize } from '../model'
 import type { ProcessFile } from '../types'
-import { toBoardCsv, type BoardOptions } from './board'
+import { toBoardCsv, toBoardCsvAll, type BoardOptions } from './board'
+import { toCommentsCsv } from './commentsCsv'
 import { fromRaciCsv, mergeTable, parseCsv, readTable, toRaciCsv, type ImportResult, type RaciCsvOptions } from './csv'
 import { fromMarkdown, toMarkdown, type MarkdownOptions } from './markdown'
 import { fromMermaid, toMermaid } from './mermaid'
@@ -10,10 +11,10 @@ import { toSvg, type SvgOptions } from './svg'
 
 export type { ImportResult } from './csv'
 export { markdownTables } from './markdown'
-export { VSDX_MIME, fromVsdx, isOldVisioName, isVisioName, toVsdx, type VsdxOptions } from './vsdx'
+export { VSDX_MIME, fromVsdx, isOldVisioName, isVisioName, toVsdx, toVsdxSet, type VsdxOptions } from './vsdx'
 
 export type ImportFormat = 'json' | 'markdown' | 'mermaid' | 'csv'
-export type ExportFormat = 'json' | 'report' | 'markdown' | 'mermaid' | 'csv' | 'board' | 'vsdx' | 'svg' | 'png'
+export type ExportFormat = 'json' | 'pdf' | 'report' | 'markdown' | 'mermaid' | 'csv' | 'board' | 'comments' | 'vsdx' | 'svg' | 'png'
 
 export const IMPORT_FORMATS: { id: ImportFormat; label: string; hint: string }[] = [
   { id: 'json', label: 'Process file (.raci.json)', hint: 'Exactly what this app saves' },
@@ -34,27 +35,31 @@ export interface ExportInfo {
 
 export const EXPORT_FORMATS: ExportInfo[] = [
   { id: 'json', label: 'Process file', ext: '.raci.json', mime: 'application/json', description: 'The complete process. Open it again here, keep it in git.', loses: 'Nothing is lost.' },
+  { id: 'pdf', label: 'PDF to sign', ext: '.html', mime: 'text/html', description: 'The report with a last page for signatures: a line for each stakeholder and a fingerprint of this exact version. Save it as a PDF from the print window, then send it for e-signing.', loses: 'The ability to open it here again. If the process changes afterwards, export a new PDF: the fingerprint will differ.' },
   { id: 'report', label: 'Report page', ext: '.html', mime: 'text/html', description: 'The diagram, who does what and the step details as one page anyone can open, print or save as a PDF.', loses: 'The ability to open it here again. It is a page for reading.' },
   { id: 'markdown', label: 'Markdown note', ext: '.md', mime: 'text/markdown', description: 'A note with the diagram, RACI table and step details. For GitHub, Obsidian and wikis.', loses: 'Nothing when the hidden extras comment is kept.' },
   { id: 'mermaid', label: 'Mermaid flowchart', ext: '.mmd', mime: 'text/plain', description: 'The diagram as text that GitHub, Notion and Obsidian can draw.', loses: 'Roles, RACI, details and layout.' },
   { id: 'csv', label: 'RACI table', ext: '.csv', mime: 'text/csv', description: 'Steps by roles, for Excel or Google Sheets. Edit it there and import it back.', loses: 'Links and layout.' },
-  { id: 'board', label: 'Task board', ext: '.csv', mime: 'text/csv', description: 'One row per step with owners, groups and dependencies, ready to import into monday, Asana, Trello or Jira.', loses: 'Layout. Tools read columns as text, so check the mapping on first import.' },
+  { id: 'board', label: 'monday.com board (CSV)', ext: '.csv', mime: 'text/csv', description: 'One row per step with owners, groups and dependencies. In monday: Add items, Import from Excel/CSV. Works for Asana, Trello and Jira too, and can cover every process at once.', loses: 'Layout. Tools read columns as text, so check the mapping on first import.' },
+  { id: 'comments', label: 'Comments (CSV)', ext: '.csv', mime: 'text/csv', description: 'Every review comment as a row: process, step, RACI or record, author, date and whether it is open. For tracking feedback in monday.', loses: 'Everything but the comments.' },
   { id: 'vsdx', label: 'Visio drawing', ext: '.vsdx', mime: 'application/vnd.ms-visio.drawing', description: 'Swimlanes, steps and connectors as a drawing Visio can open and edit. Each step carries who is involved and its details as Shape Data.', loses: 'Colours and the exact layout are simplified. New and not yet tried in Visio itself.' },
   { id: 'svg', label: 'Diagram picture (SVG)', ext: '.svg', mime: 'image/svg+xml', description: 'The swimlane diagram as a sharp picture for slides and documents.', loses: 'The RACI matrix.' },
   { id: 'png', label: 'Diagram picture (PNG)', ext: '.png', mime: 'image/png', description: 'The same picture as a PNG.', loses: 'The RACI matrix.' },
 ]
 
-export interface ExportOptions { markdown?: MarkdownOptions; csv?: RaciCsvOptions; board?: BoardOptions; svg?: SvgOptions; report?: ReportOptions }
+export interface ExportOptions { /** the processes a board or comments export covers; defaults to the one given */ files?: ProcessFile[]; resolved?: boolean; markdown?: MarkdownOptions; csv?: RaciCsvOptions; board?: BoardOptions; svg?: SvgOptions; report?: ReportOptions }
 
 /** Text for the formats that are text (everything except the Visio drawing and the PNG picture). */
 export function exportText(file: ProcessFile, format: Exclude<ExportFormat, 'png' | 'vsdx'>, opts: ExportOptions = {}): { text: string; warnings: string[] } {
   switch (format) {
     case 'json': return { text: serialize(file), warnings: [] }
     case 'report': return toReport(file, opts.report)
+    case 'pdf': return toReport(file, { ...opts.report, signoff: true })
     case 'markdown': return toMarkdown(file, opts.markdown)
     case 'mermaid': return toMermaid(file)
     case 'csv': return toRaciCsv(file, opts.csv)
-    case 'board': return toBoardCsv(file, opts.board)
+    case 'board': return opts.files && opts.files.length > 1 ? toBoardCsvAll(opts.files, opts.board) : toBoardCsv(file, opts.board)
+    case 'comments': return toCommentsCsv(opts.files ?? [file], { delimiter: opts.board?.delimiter, resolved: opts.resolved })
     case 'svg': return { text: toSvg(file, opts.svg).text, warnings: [] }
   }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:process-raci-studio:process:1",
-  "title": "Process-RACI Studio process file",
+  "title": "Props Studio process file",
   "description": "One process: its roles, lanes, diagram and RACI assignments.",
   "$comment": "The application must also check what this schema does not: (1) IDs are unique within roles, lanes, nodes and edges. (2) Every role, lane, source and target reference exists. (3) Warn when a task has other than one A, or no R. (4) Warn when a task's R role is outside its lane, for lanes that list roles. Rules 3 and 4 are warnings so that drafts can be saved. (5) Warn about a document without a Responsible, a process step without a process, and hand-offs that point at a missing process or step; these need the other processes of the workspace.",
   "type": "object",
@@ -25,6 +25,24 @@
     },
     "name": {
       "type": "string"
+    },
+    "title": {
+      "type": "string",
+      "description": "The heading shown on the diagram and on exported drawings."
+    },
+    "legend": {
+      "type": "array",
+      "description": "The drawing's key: what each shape and colour stands for.",
+      "items": {
+        "type": "object",
+        "required": ["label", "shape"],
+        "additionalProperties": false,
+        "properties": {
+          "label": { "type": "string" },
+          "shape": { "enum": ["task", "subprocess", "decision", "terminator", "document", "database", "note", "group"] },
+          "color": { "type": "string" }
+        }
+      }
     },
     "description": {
       "type": "string",
@@ -56,6 +74,12 @@
     },
     "metadata": {
       "$ref": "#/$defs/metadata"
+    },
+    "comments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/comment"
+      }
     }
   },
   "$defs": {
@@ -222,6 +246,37 @@
         },
         "metadata": {
           "$ref": "#/$defs/metadata"
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/comment"
+          }
+        },
+        "opens": {
+          "$ref": "#/$defs/id",
+          "deprecated": true,
+          "description": "Older files only. Read as subprocess.process; the app writes subprocess instead."
+        },
+        "record": {
+          "type": "object",
+          "deprecated": true,
+          "description": "Older files only. Read as the R of raci (responsible), access (readers, editors) and an attachment (link); the app writes those instead.",
+          "additionalProperties": false,
+          "properties": {
+            "responsible": {
+              "$ref": "#/$defs/roleRefs"
+            },
+            "readers": {
+              "$ref": "#/$defs/roleRefs"
+            },
+            "editors": {
+              "$ref": "#/$defs/roleRefs"
+            },
+            "link": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -251,6 +306,49 @@
         },
         "metadata": {
           "$ref": "#/$defs/metadata"
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/comment"
+          }
+        }
+      }
+    },
+    "comment": {
+      "type": "object",
+      "required": [
+        "id",
+        "author",
+        "at",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "author": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "description": "ISO date and time"
+        },
+        "text": {
+          "type": "string"
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "about": {
+          "type": "string",
+          "enum": [
+            "raci",
+            "record"
+          ],
+          "description": "On a step: the comment is about its RACI or its document record."
         }
       }
     },
